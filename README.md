@@ -101,36 +101,23 @@ Each corresponds to a bug this codebase actually shipped and fixed.
 
 ## Setting up
 
-skuld builds against sibling checkouts, so the expected layout is:
+skuld needs **two sibling checkouts**, both of unreleased libraries:
 
 ```
-.../urd              git clone git@github.com:replikativ/urd.git
-.../netz             git clone git@github.com:replikativ/netz.git
-.../datahike         git clone git@github.com:replikativ/datahike.git
-.../kontor           git clone git@github.com:replikativ/kontor.git
-.../datalog-parser   git clone git@github.com:replikativ/datalog-parser.git
-.../skuld            this repository
+.../urd     git clone git@github.com:replikativ/urd.git
+.../netz    git clone git@github.com:replikativ/netz.git
+.../skuld   this repository
 ```
 
-**All of them on their default branch** — verified, not assumed: the full suite
-passes with every dependency checked out at `main`.
+Everything else — datahike, kontor, datalog-parser, kabel — comes from
+Clojars. Verified, not assumed: the whole suite passes against released
+versions, including the three-JVM determinism test, whose subprocess reads
+`deps.edn` rather than any override.
 
-One extra step, and it is datahike's rather than skuld's. datahike generates
-part of its Java API and the generated source is not tracked, so a fresh clone
-needs:
-
-```
-cd ../datahike && bb codegen-java
-```
-
-Without it you get `Error building classpath. The following libs must be
-prepared before use: [io.replikativ/datahike]`, which does not say what to do.
-
-Identity comes from **netz**, not kabel. It lived in kabel once, only ever on an
-unmerged branch, so anyone who cloned kabel and got `main` could not build this
-at all. `netz.identity` is self-contained — geheimnis, not kabel — skuld names no kabel
-dependency of its own: urd and netz each depend on a released kabel, and
-ordinary resolution applies.
+Identity comes from **netz**, not kabel. It lived in kabel once, only ever on
+an unmerged branch, so anyone who cloned kabel and got `main` could not build
+this at all. `netz.identity` is self-contained — geheimnis, not kabel — and
+skuld names no kabel dependency of its own.
 
 ## Running the tests
 
@@ -138,9 +125,20 @@ ordinary resolution applies.
 clj -M:test
 ```
 
-169 tests. One spawns three JVMs and compares their databases datom for datom,
-because determinism is the property the whole thing rests on and two replicas
-in one process share caches that make them agree for the wrong reason.
+170 tests, and two of them are a real network rather than a simulation:
+
+- **four validators over websockets** — each with its own file-backed datahike
+  database, speaking Tendermint through kabel with real Ed25519 identities and
+  wall-clock timers. Nothing coordinates the four databases; if they agree it
+  is because consensus made them agree. Order is asserted, not just content.
+- **three separate JVMs** replaying the same blocks and comparing their
+  databases datom for datom, because determinism is what the whole thing rests
+  on and two replicas in one process share caches that make them agree for the
+  wrong reason.
+
+Both are tagged `^:integration` because they bind ports and assert progress
+against a wall clock, but `clj -M:test` does **not** exclude them. A consensus
+ledger whose socket path is optional in CI is one whose socket path rots.
 
 ## Known incomplete
 

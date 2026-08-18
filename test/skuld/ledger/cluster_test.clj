@@ -1,8 +1,11 @@
 (ns skuld.ledger.cluster-test
   "The cluster, run for real, as a test.
 
-  `^:integration` because it binds ports and asserts progress against a wall
-  clock. `bin/test-all` runs it; `clj -M:test` does not."
+  Tagged `^:integration` because it binds ports and asserts progress against a
+  wall clock, so it is the one to skip when a machine is loaded. The `:test`
+  alias does NOT exclude it -- `clj -M:test` runs the real network, which is
+  the point: a consensus ledger whose socket path is optional in CI is a
+  consensus ledger whose socket path rots."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :refer [<!! timeout]]
             [skuld.ledger.cluster :as cluster]))
