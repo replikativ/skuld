@@ -170,5 +170,9 @@ doc/interop/          a client in Python, sharing no code with skuld
 
 ## License
 
-Copyright © 2026 Christian Weilbach. Distributed under the Eclipse Public
-License version 1.0.
+Copyright © 2026 Christian Weilbach. Distributed under the MIT License.
+
+skuld's dependencies keep their own licences — urd, datahike, konserve and
+kabel are EPL. EPL is file-level copyleft, so it attaches to those files rather
+than to work that merely depends on them, which is why an MIT project can use
+them. Nothing here is legal advice.
