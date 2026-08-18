@@ -38,14 +38,6 @@
         ;; `peer-id`, `peer-id-bytes`, `genesis-authorises?`.
         io.replikativ/netz {:local/root "../netz"}
 
-        ;; Pinned explicitly to break a conflict rather than because skuld uses
-        ;; it directly: urd depends on released kabel and netz on a local
-        ;; checkout, and tools.deps cannot compare `:local/root` against
-        ;; `:mvn/version`. The released one wins here because skuld uses netz
-        ;; for IDENTITY only -- which is self-contained, on geheimnis rather
-        ;; than kabel -- so netz's transport seam, the reason it pins a local
-        ;; checkout, is never loaded by this project.
-        org.replikativ/kabel {:mvn/version "0.3.107"}
 
         ;; Invariants: the Datalog guard machinery skuld's contracts are
         ;; written in.
