@@ -9,6 +9,18 @@
         ;; must stay that way -- urd knows nothing about accounts, fees or
         ;; stake, and the moment it does, the consensus library has a ledger in
         ;; it.
+        ;;
+        ;; `../urd-core`, not `../urd`, and only because of where the code
+        ;; currently sits: both are checkouts of replikativ/urd, and the work
+        ;; skuld needs is on the `core-protocol` branch in `urd-core` while
+        ;; `../urd` is still on `main`. Pointed at `../urd` today this does not
+        ;; even load -- stale `main` predates `urd.wire` and does not carry the
+        ;; geheimnis dependency.
+        ;;
+        ;; Once `core-protocol` reaches `main`, this becomes `../urd` and
+        ;; nothing else changes. Note the three-JVM determinism test spawns a
+        ;; plain `clojure -M` subprocess, so a `-Sdeps` override does NOT reach
+        ;; it -- that test is only green when this coordinate is right.
         io.replikativ/urd {:local/root "../urd-core"}
 
         ;; The database. skuld's state IS a datahike database: transactions are
