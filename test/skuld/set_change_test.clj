@@ -16,13 +16,16 @@
   real protocol under a real message schedule, which the simulator gives
   deterministically, in memory, in seconds.
 
-  ## The trigger is liveness, because it is the only one there is
+  ## The trigger is liveness, because it needs no sender
 
-  There is no staking transaction -- see `skuld.consensus`. A validator that
-  stops voting is jailed by the ledger, jailing removes it from `active-set`,
-  and that is a set change with no transaction in it. So the absent validator
-  here is not a contrivance to produce an update; it is the one path a running
-  chain actually has."
+  A validator that stops voting is jailed by the ledger, jailing removes it
+  from `active-set`, and that is a set change with no transaction in it at all.
+  That makes it the cleanest trigger to test the wire with: nothing here has to
+  sign anything.
+
+  Staking intents are the other trigger and reach the same code -- see
+  `skuld.staking-test`, which drives `:create-validator` and `:delegate`
+  through signed transactions."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [urd.consensus.sim :as sim]

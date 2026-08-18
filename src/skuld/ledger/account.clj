@@ -223,9 +223,9 @@
        :violations ...}
 
   `envelope` is `{:sender <hex> :nonce n :tx-data [...]}`. The SIGNATURE is
-  not checked here -- `skuld.ledger.authz/admit` does that at the edge, before
-  this is reached, for the same reason `urd.consensus.auth` verifies before
-  the state machine sees anything.
+  not checked here -- `skuld.boundary/admit` does that at the edge, before this
+  is reached, for the same reason `urd.consensus.auth` verifies before the
+  state machine sees anything.
 
   Order: nonce, then funds, then price, then scope. Each is cheaper than the
   next and each can refuse on its own.

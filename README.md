@@ -110,9 +110,9 @@ prepared before use: [io.replikativ/datahike]`, which does not say what to do.
 
 Identity comes from **netz**, not kabel. It lived in kabel once, only ever on an
 unmerged branch, so anyone who cloned kabel and got `main` could not build this
-at all. `netz.identity` is self-contained — geheimnis, not kabel — and kabel is
-pinned here to its released version purely to break a `:local/root` versus
-`:mvn/version` conflict between urd and netz.
+at all. `netz.identity` is self-contained — geheimnis, not kabel — skuld names no kabel
+dependency of its own: urd and netz each depend on a released kabel, and
+ordinary resolution applies.
 
 ## Running the tests
 
@@ -135,15 +135,21 @@ Not "untested" — *not built yet*, and the chain would behave wrongly if used:
   so splitting writes evades the bound.
 - A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
   repeatable, which is a denial-of-service lever.
+- **Guard registration has no path through a block.** `deploy/admit-registration`
+  validates and prices a registration and nothing calls it, so an invariant can
+  only reach the database by a direct `d/transact` at genesis.
+- Equivocation and unjailing are likewise unreachable from a block:
+  `stake/handle-equivocation` and `stake/unjail` have no callers, so slashing
+  for a double-sign is state-level machinery with nothing driving it.
 
 There is more, with measurements, in the internal backlog.
 
 ## Layout
 
 ```
-src/skuld/            the chain: boundary, block, staking, invariants, epochs
+src/skuld/            the chain: boundary, block, staking, invariant, conservation
 src/skuld/ledger/     the substrate: accounts, authz, ownership, cost, stake
-doc/interop/          a client and a light client, in Python, sharing no code
+doc/interop/          a client in Python, sharing no code with skuld
 ```
 
 ## License

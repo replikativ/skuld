@@ -7,7 +7,8 @@
 
   ## The order is load-bearing
 
-      mint -> allocate -> liveness -> transactions -> set changes -> persist
+      mint -> allocate -> liveness -> transactions -> staking intents
+           -> set changes -> persist -> conservation
 
   Taken from Cosmos, where it is `mint -> distribution -> slashing ->
   evidence -> staking-EndBlock` and the comment explaining it is worth more
@@ -30,12 +31,15 @@
 
   It is stored two ways, deliberately:
 
-    :urd.stake/state   the whole model as EDN, one datom. Authoritative,
-                       replayable, and covered by the app-hash.
-    :urd.stake/power   one datom per bonded validator. Redundant with the
-                       above, and the point is that it is QUERYABLE -- an
-                       invariant can gate on whether the sender is a current
-                       validator, which the EDN blob cannot express.
+    an entity per validator, delegation and unbonding pair, with the fields an
+    invariant must read as real attributes -- see the projection note further
+    down, and `save-stake-tx-data`. It used to be one EDN blob under
+    `:urd.stake/state`, rewritten whole every block; that attribute is gone.
+
+    :urd.stake/globals the scalars that are not per-entity: height, time, the
+                       community pool, the last announced set.
+    :urd.stake/power   one datom per bonded validator, so an invariant can gate
+                       on whether the sender is a current validator.
 
   Both are in the `urd.stake` namespace, which `ownership/protocol-attribute?`
   refuses to let any sender write."
@@ -426,7 +430,8 @@
         (doall
          (for [env txs]
            (let [r (boundary/admit conn policy env)]
-             (when (seq (:apply r))
+             (if-not (seq (:apply r))
+               r
                ;; Storage is a POST-condition: the transaction is applied
                ;; speculatively, and rolled back as a whole if it leaves any
                ;; account unable to cover its residency. Checking per-datom
@@ -441,18 +446,27 @@
                  (if (seq short)
                    ;; Refused for storage. The fee still applies -- a refusal
                    ;; that wrote nothing would leave the nonce unspent.
+                   ;;
+                   ;; And the RESULT is the refusal, not the admission. This
+                   ;; branch used to transact the refusal and yield `r` anyway,
+                   ;; so `:results` reported `{:ok? true :fee <full price>}`
+                   ;; for a transaction that landed nothing and was charged the
+                   ;; base fee -- measured at a reported 201,366 against an
+                   ;; actual 1,164. Anything reconciling on these results, an
+                   ;; indexer or a fee audit, disagreed with the ledger.
                    (let [refused (account/settle @conn
                                                  {:sender (:sender env) :nonce (:nonce env) :tx-data []}
                                                  {:schedule (:schedule policy)})]
-                     (d/transact conn (:apply refused)))
-                   (do
-                     (let [{:keys [tx-data]} (d/transact conn (:apply r))]
-                       (vswap! intents into
-                               (map (fn [i] [(:sender env) i]))
-                               (staking/intents tx-data)))))))
-             r)))
+                     (d/transact conn (:apply refused))
+                     (assoc refused :ok? false :reason :insufficient-storage
+                            :shortfall (vec short)))
+                   (let [{:keys [tx-data]} (d/transact conn (:apply r))]
+                     (vswap! intents into
+                             (map (fn [i] [(:sender env) i]))
+                             (staking/intents tx-data))
+                     r)))))))
 
-        ;; 3b. Staking intents, applied in block order against the stake state
+;; 3b. Staking intents, applied in block order against the stake state
         ;;     the transactions just produced. Pure: `apply-intents` reads a
         ;;     balance function and returns the debits for the caller to
         ;;     transact, so two validators applying the same block cannot

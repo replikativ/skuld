@@ -31,8 +31,8 @@
 
   ## Running it
 
-      clj -M:ledger -m skuld.ledger.cluster            ; 4 validators, 20 seconds
-      clj -M:ledger -m skuld.ledger.cluster 5 30 48000 ; n, seconds, base port"
+      clj -M -m skuld.ledger.cluster            ; 4 validators, 20 seconds
+      clj -M -m skuld.ledger.cluster 5 30 48000 ; n, seconds, base port"
   (:require [clojure.core.async :refer [<!! timeout]]
             [superv.async :refer [S <?? go-try- <?-]]
             [datahike.api :as d]

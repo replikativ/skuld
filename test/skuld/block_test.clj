@@ -137,3 +137,42 @@
       (is (= (mapv #(mapv (juxt :ok? :reason :fee) (:results %)) a)
              (mapv #(mapv (juxt :ok? :reason :fee) (:results %)) b))
           "and every transaction was decided the same way"))))
+
+(deftest a-storage-refusal-is-reported-as-a-refusal
+  (testing "`apply-block`'s `:results` used to report `{:ok? true :fee <full
+            price>}` for a transaction the storage post-condition had just
+            rolled back: the branch transacted the refusal and then yielded the
+            original admission anyway. Measured at a reported fee of 201,366
+            against an actual charge of 1,164, with zero effects landed.
+
+            Anything reconciling on these results -- an indexer, a client, a
+            fee audit -- disagreed with the ledger and had no way to notice."
+    (let [alice (kp) bob (kp)
+          c (node alice bob)
+          _ (genesis-stake c :v)
+          ;; A write far larger than the sender can cover residency for. The
+          ;; balance is 10,000,000 and the rate is per byte per block, so a few
+          ;; thousand entities is comfortably over.
+          big (vec (for [i (range 4000)]
+                     {:db/id (- (inc i)) (keyword (hex alice) "note") (str "row-" i)}))
+          before (:balance (account/account @c (hex alice)))
+          r (block/apply-block c policy
+                               {:height 1 :time 1000 :commit {:v {:power 5 :vote :commit}}
+                                :txs [(envelope alice 1 big)]})
+          result (first (:results r))
+          after (:balance (account/account @c (hex alice)))]
+
+      (testing "the effects did not land"
+        (is (zero? (count (d/q [:find '?n :where ['?e (keyword (hex alice) "note") '?n]] @c)))))
+
+      (testing "and the result says so"
+        (is (false? (:ok? result)))
+        (is (= :insufficient-storage (:reason result)))
+        (is (seq (:shortfall result)) "naming who was short"))
+
+      (testing "the reported fee is the one actually charged"
+        (is (= (:fee result) (- before after))
+            (str "reported " (:fee result) ", charged " (- before after))))
+
+      (testing "and the nonce is still spent, or the refusal is a free retry"
+        (is (= 1 (:nonce (account/account @c (hex alice)))))))))

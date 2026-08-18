@@ -35,7 +35,7 @@
                    ;; its own right: a key does not get to invent attributes
                    ;; in its own namespace for free. Installing schema for
                    ;; `:<my-key>/*` is a plausible thing to permit, and is
-                   ;; not built yet — see docs/ledger-backlog.md.
+                   ;; not built yet.
                    {:db/ident (keyword alice "note")
                     :db/valueType :db.type/string
                     :db/cardinality :db.cardinality/one}])

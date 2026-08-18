@@ -45,19 +45,18 @@
 
   ## What this namespace deliberately does not do
 
-  There is still no STAKING TRANSACTION. A user cannot bond, delegate or
-  unbond over the wire, because `ownership/protocol-attribute?` refuses any
-  sender write under `urd.stake` and nothing else offers a path. Validators are
-  created at genesis by direct calls.
+  This namespace carries updates; it does not decide what causes them. Two
+  triggers reach it.
 
-  That leaves exactly one trigger reachable from a running chain, and it is a
-  real one: LIVENESS. A validator that stops voting is jailed by
-  `stake/record-vote`, jailing removes it from `active-set`, and that is a set
-  change with no transaction anywhere in it. `skuld.set-change-test` drives
-  precisely that, through a simulated cluster, end to end.
+  STAKING INTENTS. `skuld.staking` admits `:create-validator`, `:delegate` and
+  `:undelegate` as ordinary signed transactions, and `block/apply-block`
+  applies them before set changes are computed.
 
-  A staking transaction is the obvious next step and is a protocol design
-  question rather than a wiring one -- see the backlog."
+  LIVENESS. A validator that stops voting is jailed by `stake/record-vote`,
+  jailing removes it from `active-set`, and that is a set change with no
+  transaction in it at all. `skuld.set-change-test` drives that path end to end
+  through a simulated cluster, because it is the one trigger that needs no
+  sender."
   (:require [skuld.block :as block]))
 
 (defn driver

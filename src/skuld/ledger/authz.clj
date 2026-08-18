@@ -93,11 +93,17 @@
 
   Anything whose namespace is not a 64-character hex string is a system
   attribute: `:db/ident`, `:kontor.account/path`, the ledger's own schema.
-  These are READABLE by everyone -- reads are not gated here at all -- and
-  writable only by a key in `:system-writers`, which is how genesis and
-  governance install schema. The separation needs no registry: a hex namespace
-  and an alphabetic one cannot collide, so a user key can never name a system
-  attribute however it is constructed."
+  These are READABLE by everyone -- reads are not gated here at all. The
+  separation needs no registry: a hex namespace and an alphabetic one cannot
+  collide, so a user key can never name a system attribute however it is
+  constructed.
+
+  `:system-writers` below is part of THIS namespace's `scope-violations`, which
+  the live write path does not use. `skuld.boundary/admit` routes through
+  `ownership/violations` instead, and that refuses a protocol attribute before
+  ownership or any writer set is consulted -- so under the live boundary no
+  key writes `:urd.account/*` or `:urd.stake/*`, configured writer or not.
+  Genesis installs schema by transacting directly, not through a boundary."
   (:require [clojure.core.async :refer [go <!]]
             [netz.identity :as nid]
             [org.replikativ.geheimnis.sign :as sign]

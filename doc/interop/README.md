@@ -21,7 +21,7 @@ The signature covers the canonical CBOR encoding of
 ```clojure
 {:chain "urd-testnet-1"   ; domain separation. NOT optional -- see below
  :sender "deadbeefcafe"   ; your namespace: the hex of your genesis hash
- :nonce 7                 ; strictly increasing per sender; replay protection
+ :nonce 7                 ; exactly one more than the last; replay protection
  :tx-data [...]}          ; the datahike transaction
 ```
 

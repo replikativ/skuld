@@ -104,7 +104,7 @@
 (def fees
   "What a registration costs.
 
-  `:recursive` is deliberately far above `:bounded`. It is not an estimate of
+  `:recursive` is deliberately far above `:base` plus bytes. It is not an estimate of
   anything -- it is the price of opting out of static bounding until fuel
   metering exists."
   {:base       10000
