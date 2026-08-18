@@ -1,0 +1,13 @@
+{:cljdoc.doc/tree
+ [["Readme" {:file "README.md"}]
+  ["Using the chain" {}
+   ["Transactions" {:file "doc/transactions.md"}]
+   ["Identity"     {:file "doc/identity.md"}]
+   ["Ownership"    {:file "doc/ownership.md"}]]
+  ["The protocol" {}
+   ["Staking"            {:file "doc/staking.md"}]
+   ["Invariants"         {:file "doc/invariants.md"}]
+   ["Economics"          {:file "doc/economics.md"}]
+   ["Conservation laws"  {:file "doc/conservation.md"}]]
+  ["Interoperating" {}
+   ["Writing a client" {:file "doc/interop/README.md"}]]]}

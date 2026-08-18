@@ -81,6 +81,24 @@ the current transaction would undo nothing.
 
 Each corresponds to a bug this codebase actually shipped and fixed.
 
+## Guides
+
+- [Transactions](doc/transactions.md) — the envelope, the admission pipeline,
+  every refusal reason and what it costs
+- [Identity](doc/identity.md) — why a namespace is a genesis hash rather than a
+  public key, and what rotation does and does not do yet
+- [Ownership](doc/ownership.md) — row ownership, protocol state, and the
+  request namespace that lets you ask the protocol for something
+- [Staking](doc/staking.md) — validators, shares, F1 rewards, slashing,
+  jailing, epochs, and the datom projection
+- [Invariants](doc/invariants.md) — Datalog guards, dispatch on produced
+  datoms, and what registration has to check before it is safe
+- [Economics](doc/economics.md) — gas versus storage, the fee schedule, who
+  pays for a byte, issuance
+- [Conservation laws](doc/conservation.md) — the five properties checked every
+  block, and why a violation halts the node
+- [Writing a client](doc/interop/README.md) — in Python, sharing no code
+
 ## Setting up
 
 skuld builds against sibling checkouts, so the expected layout is:
