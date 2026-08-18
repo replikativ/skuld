@@ -1,0 +1,504 @@
+(ns skuld.block
+  "One block: the whole application, in the order it has to happen.
+
+  Everything below this namespace is a pure function or a single-transaction
+  boundary. This is where they compose into the thing a validator actually
+  runs, and the composition is almost entirely about ORDER.
+
+  ## The order is load-bearing
+
+      mint -> allocate -> liveness -> transactions -> set changes -> persist
+
+  Taken from Cosmos, where it is `mint -> distribution -> slashing ->
+  evidence -> staking-EndBlock` and the comment explaining it is worth more
+  than the code: distribution must run BEFORE slashing so that rewards are
+  allocated against the stake distribution that actually did the work. Slash
+  first and you have allocated rewards against stake that no longer exists,
+  leaving them stranded with nothing to pay them from.
+
+  The same reasoning puts liveness before transactions here: a validator
+  jailed this block should not be paid for it, and jailing is what removes it
+  from the set.
+
+  ## Why the stake state is persisted into the same database
+
+  Not as a convenience. urd's app-hash exists to catch divergence one block
+  after it happens, and it covers what is in the database. Stake state held
+  beside the database is stake state where two nodes can silently disagree
+  about a balance forever -- which is precisely the failure `apphash` defaults
+  to REQUIRED in order to prevent.
+
+  It is stored two ways, deliberately:
+
+    :urd.stake/state   the whole model as EDN, one datom. Authoritative,
+                       replayable, and covered by the app-hash.
+    :urd.stake/power   one datom per bonded validator. Redundant with the
+                       above, and the point is that it is QUERYABLE -- an
+                       invariant can gate on whether the sender is a current
+                       validator, which the EDN blob cannot express.
+
+  Both are in the `urd.stake` namespace, which `ownership/protocol-attribute?`
+  refuses to let any sender write."
+  (:require [clojure.edn :as edn]
+            [datahike.api :as d]
+            [skuld.ledger.account :as account]
+            [skuld.ledger.stake :as stake]
+            [skuld.ledger.storage :as storage]
+            [skuld.boundary :as boundary]
+            [skuld.conservation :as conservation]
+            [skuld.staking :as staking]))
+
+(def default-epoch-length
+  "Blocks per epoch: how long a validator set stays put.
+
+  Stake-driven set changes are held to the epoch boundary; jailing is not. The
+  reasons pull in opposite directions and both are real.
+
+  FOR holding them: round-robin's proposer is `(mod height (count
+  validators))` over the sorted ids, so every set change reindexes the whole
+  rotation. Once staking is reachable from a transaction, that index is
+  something an attacker can churn on demand. Cosmos's ADR-039 wants epochs for
+  the same stability -- it names threshold cryptography, which cannot run a DKG
+  that outlives its own validator set, and light-client proof size. Solana
+  bounds the same thing differently, with a rate limit of about 9% of active
+  stake per epoch.
+
+  AGAINST holding them: ADR-039 is equally clear about the cost, and jailing is
+  where it bites. A jailed validator that stays in the set keeps taking
+  proposer turns it will not answer, so deferring an involuntary removal
+  defeats the purpose of having one -- the mechanism exists to remove a
+  validator that is hurting liveness NOW.
+
+  So: economic churn waits for the boundary, provable absence does not. The
+  griefing vector ADR-039 mentions -- a validator timing an infraction to
+  remove itself from proposer duty -- is real and is the price."
+  10)
+
+(def schema
+  [{:db/ident :urd.stake/id
+    :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one
+    :db/unique :db.unique/identity}
+   ;; Global scalars only: height, time, community pool, pending issuance, the
+   ;; last announced set. Bounded by `max-validators`, not by adoption.
+   {:db/ident :urd.stake/globals
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake/validator
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique :db.unique/identity}
+   {:db/ident :urd.stake/power
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake/fees-through
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
+
+   ;; ---- One entity per validator ----------------------------------------
+   ;;
+   ;; The fields an INVARIANT needs to read are attributes; everything else is
+   ;; a bounded per-validator blob. `:shares` and `:tokens` are what
+   ;; `delegator-shares` and `positive-delegation` are stated over, and a
+   ;; Datalog query cannot see inside a string.
+   {:db/ident :urd.stake.validator/id
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique :db.unique/identity}
+   {:db/ident :urd.stake.validator/tokens
+    :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
+   ;; `db.type/bigint` holds a `clojure.lang.BigInt` exactly and `sum`
+   ;; aggregates over it -- both checked, because the whole share-conservation
+   ;; invariant rests on them.
+   {:db/ident :urd.stake.validator/shares
+    :db/valueType :db.type/bigint
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.validator/status
+    :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.validator/jailed?
+    :db/valueType :db.type/boolean
+    :db/cardinality :db.cardinality/one}
+   ;; commission, period, cum-ratio, historical, slashes, reward pools, and the
+   ;; signing window. Bounded: `historical` is refcounted and pruned, the
+   ;; window is `signed-blocks-window` entries, and there are at most
+   ;; `max-validators` of these.
+   {:db/ident :urd.stake.validator/internal
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+
+   ;; ---- One entity per delegation ---------------------------------------
+   ;;
+   ;; THE point of the projection. Delegations are the only part that grows
+   ;; with adoption, and datahike writes no datom for an unchanged value, so a
+   ;; block that touches one delegation writes one delegation.
+   {:db/ident :urd.stake.delegation/id
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique :db.unique/identity}
+   {:db/ident :urd.stake.delegation/delegator
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.delegation/validator
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.delegation/shares
+    :db/valueType :db.type/bigint
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.delegation/internal
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+
+   ;; ---- One entity per unbonding pair -----------------------------------
+   {:db/ident :urd.stake.unbonding/id
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique :db.unique/identity}
+   {:db/ident :urd.stake.unbonding/entries
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+;; ============================================================
+;; The stake projection
+;; ============================================================
+;;
+;; The stake model USED to be one EDN blob under `:urd.stake/state`, rewritten
+;; whole on every block. Measured on this repo:
+;;
+;;     4 validators,      0 delegations       1.7 KB
+;;     4 validators,  1,000 delegations     114   KB
+;;   100 validators, 10,000 delegations    1160   KB
+;;
+;; written and covered by the app-hash EVERY BLOCK. That is a wall, and it is
+;; also opaque: an invariant is a Datalog query, and no query can look inside a
+;; string.
+;;
+;; So: an entity per validator, per delegation and per unbonding pair, with the
+;; fields invariants read as real attributes. datahike writes NO datom for an
+;; unchanged value -- measured at 0 tx-datoms for 100 unchanged entities and 2
+;; for one changed -- so persistence became proportional to CHANGE rather than
+;; to total size.
+;;
+;; What stays in a blob is bounded by construction: a validator's reward
+;; internals and signing window (there are at most `max-validators` of these,
+;; each a fixed size), a delegation's period snapshot, and an unbonding pair's
+;; entries (capped at `max-entries`). Splitting those further would add datoms
+;; without making any invariant expressible.
+;;
+;; Ids travel through `pr-str`/`read-string` rather than `str`/`keyword`. A
+;; validator id is a namespace string in production and a keyword in most
+;; tests, and `(str :v1)` loses the difference: `read-string` gives back
+;; exactly what went in, for both.
+
+(defn- id->s [x] (pr-str x))
+(defn- s->id [s] (edn/read-string s))
+
+(def ^:private validator-attrs
+  "The validator fields that are real attributes, and therefore queryable."
+  {:urd.stake.validator/tokens  :tokens
+   :urd.stake.validator/shares  :shares
+   :urd.stake.validator/status  :status
+   :urd.stake.validator/jailed? :jailed?})
+
+(defn- validator-tx-data [st]
+  (vec (for [[v val*] (sort-by (comp str key) (:validators st))]
+         (into {:urd.stake.validator/id (id->s v)
+                :urd.stake.validator/internal
+                (pr-str {:rest (apply dissoc val* (vals validator-attrs))
+                         :signing (get-in st [:signing v])})}
+               (map (fn [[attr k]] [attr (get val* k)]))
+               validator-attrs))))
+
+(defn- delegation-tx-data [st]
+  (vec (for [[[d v] del] (sort-by (comp str key) (:delegations st))]
+         {:urd.stake.delegation/id (id->s [d v])
+          :urd.stake.delegation/delegator (id->s d)
+          :urd.stake.delegation/validator (id->s v)
+          :urd.stake.delegation/shares (:shares del)
+          :urd.stake.delegation/internal (pr-str (dissoc del :shares))})))
+
+(defn- unbonding-tx-data [st]
+  (vec (for [[k entries] (sort-by (comp str key) (:unbonding st))]
+         {:urd.stake.unbonding/id (id->s k)
+          :urd.stake.unbonding/entries (pr-str entries)})))
+
+(defn- globals-of [st]
+  (select-keys st [:height :time :community :pending-issuance :last-set]))
+
+(defn- existing-ids
+  "The ids currently stored under `attr`."
+  [db attr]
+  (into #{} (map first) (d/q [:find '?id :where ['?e attr '?id]] db)))
+
+(defn- vanished-tx-data
+  "Datoms neutralising rows the model no longer has.
+
+  Without this the projection is LOSSY IN THE WORST DIRECTION. `stake/undelegate`
+  dissocs a delegation when its last share is unbonded, so it simply stops
+  appearing in `(:delegations st)` -- and a `save` that only writes what the
+  model contains leaves the old row behind with its FULL share count. The next
+  block reads that row back, so the delegation resurrects; and
+  `conservation/delegator-shares` compares the sum of delegation shares against
+  the validator's, sees a validator at zero and a delegation at full, and halts
+  every node. Permanently, because the datom is persisted and replayed on
+  restart.
+
+  A delegator triggers it by unbonding completely -- ordinary use, not an
+  attack -- for the price of two transactions.
+
+  Zeroing rather than retracting: `load-stake` already drops zero-share rows
+  and zero-power validators, so a zero is the tombstone the read path already
+  understands. Real retraction needs the entity ids and is worth doing to stop
+  the rows accumulating, but it is a storage question rather than a correctness
+  one, and this is the correctness fix."
+  [db st]
+  (let [live-delegations (into #{} (map (fn [k] (id->s k))) (keys (:delegations st)))
+        live-unbonding   (into #{} (map (fn [k] (id->s k))) (keys (:unbonding st)))
+        live-validators  (into #{} (map (fn [v] (id->s v))) (keys (:validators st)))
+        live-power       (into #{} (map (fn [[v _]] (str v))) (stake/active-set st))]
+    (into
+     []
+     cat
+     [;; A delegation that is gone reads back as zero shares.
+      (for [id (sort (existing-ids db :urd.stake.delegation/id))
+            :when (not (contains? live-delegations id))]
+        {:urd.stake.delegation/id id :urd.stake.delegation/shares (bigint 0)})
+      ;; An unbonding pair whose entries all matured.
+      (for [id (sort (existing-ids db :urd.stake.unbonding/id))
+            :when (not (contains? live-unbonding id))]
+        {:urd.stake.unbonding/id id :urd.stake.unbonding/entries (pr-str [])})
+      ;; A validator removed from the model entirely. Zero tokens AND zero
+      ;; shares together, or `no-zombie-shares` would fire on the tombstone.
+      (for [id (sort (existing-ids db :urd.stake.validator/id))
+            :when (not (contains? live-validators id))]
+        {:urd.stake.validator/id id
+         :urd.stake.validator/tokens 0
+         :urd.stake.validator/shares (bigint 0)
+         :urd.stake.validator/status :unbonded
+         :urd.stake.validator/jailed? false
+         :urd.stake.validator/internal (pr-str {:rest {}})})
+      ;; `:urd.stake/power` exists so an invariant can ask whether the sender
+      ;; is a CURRENT validator. A row left behind after a validator leaves the
+      ;; active set answers that question wrongly, forever.
+      (for [id (sort (existing-ids db :urd.stake/validator))
+            :when (not (contains? live-power id))]
+        {:urd.stake/validator id :urd.stake/power 0})])))
+
+(defn save-stake-tx-data
+  "Persist `st` as datoms, plus the queryable power projection.
+
+  Takes the DATABASE, because a projection has to say what is no longer there
+  as well as what is -- see `vanished-tx-data`, and note that the first version
+  of this function did not, which made a complete undelegation halt the chain."
+  [db st through]
+  (into (into [{:urd.stake/id :singleton
+                :urd.stake/globals (pr-str (globals-of st))
+                :urd.stake/fees-through through}]
+              (concat (validator-tx-data st)
+                      (delegation-tx-data st)
+                      (unbonding-tx-data st)
+                      (vanished-tx-data db st)))
+        (for [[v p] (stake/active-set st)]
+          {:urd.stake/validator (str v) :urd.stake/power p})))
+
+(defn- load-validators [db]
+  (into {}
+        (for [[id tokens shares status jailed? internal]
+              (d/q '[:find ?id ?tokens ?shares ?status ?jailed ?internal
+                     :where
+                     [?e :urd.stake.validator/id ?id]
+                     [?e :urd.stake.validator/tokens ?tokens]
+                     [?e :urd.stake.validator/shares ?shares]
+                     [?e :urd.stake.validator/status ?status]
+                     [?e :urd.stake.validator/jailed? ?jailed]
+                     [?e :urd.stake.validator/internal ?internal]]
+                   db)
+              ;; A TOMBSTONE, not a validator: `vanished-tx-data` neutralises a
+              ;; removed validator by zeroing it and emptying its internals.
+              ;; A freshly created validator is also at zero tokens and zero
+              ;; shares, but carries its commission, period and historical
+              ;; records -- which is what tells the two apart.
+              :when (not (and (zero? tokens) (zero? shares)
+                              (empty? (:rest (edn/read-string internal)))))]
+          [(s->id id) (assoc (:rest (edn/read-string internal))
+                             :tokens tokens :shares shares
+                             :status status :jailed? jailed?)])))
+
+(defn- load-signing [db]
+  (into {}
+        (keep (fn [[id internal]]
+                (when-let [sg (:signing (edn/read-string internal))]
+                  [(s->id id) sg])))
+        (d/q '[:find ?id ?internal
+               :where
+               [?e :urd.stake.validator/id ?id]
+               [?e :urd.stake.validator/internal ?internal]]
+             db)))
+
+(defn- load-delegations [db]
+  (into {}
+        ;; Zero-share rows are gone as far as the model is concerned. See
+        ;; `save-stake-tx-data` on why they are still in the database.
+        (keep (fn [[id shares internal]]
+                (when-not (zero? shares)
+                  [(s->id id) (assoc (edn/read-string internal) :shares shares)])))
+        (d/q '[:find ?id ?shares ?internal
+               :where
+               [?e :urd.stake.delegation/id ?id]
+               [?e :urd.stake.delegation/shares ?shares]
+               [?e :urd.stake.delegation/internal ?internal]]
+             db)))
+
+(defn- load-unbonding [db]
+  (into {}
+        (keep (fn [[id entries]]
+                (let [es (edn/read-string entries)]
+                  (when (seq es) [(s->id id) es]))))
+        (d/q '[:find ?id ?entries
+               :where
+               [?e :urd.stake.unbonding/id ?id]
+               [?e :urd.stake.unbonding/entries ?entries]]
+             db)))
+
+(defn load-stake
+  "The persisted stake state, or a fresh one.
+
+  Reassembled from datoms rather than read out of one blob -- see the
+  projection note above. `params` is supplied by the caller and never
+  persisted: it is node configuration, and a chain whose parameters came back
+  out of its own database could not have them changed by anything but a
+  migration."
+  [db params]
+  (if-let [g (ffirst (d/q '[:find ?g :where [?e :urd.stake/id :singleton]
+                            [?e :urd.stake/globals ?g]] db))]
+    (merge (stake/init params)
+           (edn/read-string g)
+           {:validators (load-validators db)
+            :delegations (load-delegations db)
+            :unbonding (load-unbonding db)}
+           (let [sg (load-signing db)]
+             (when (seq sg) {:signing sg})))
+    (stake/init params)))
+
+(defn- fees-through [db]
+  (or (ffirst (d/q '[:find ?t :where [?e :urd.stake/id :singleton]
+                     [?e :urd.stake/fees-through ?t]] db))
+      0))
+
+(defn apply-block
+  "Apply one block. Returns `{:stake s :updates u :results [...]}`.
+
+  `block` is `{:height h :time t :commit {v {:power p :vote k}} :txs [envelope]}`.
+
+  Deterministic given the same database and the same block, which is the only
+  property that matters here: every validator runs this and must produce the
+  same datoms, the same app-hash, and the same validator-set updates."
+  [conn policy {:keys [height time commit txs]}]
+  (let [st0 (-> (load-stake @conn (:stake-params policy stake/default-params))
+                (assoc :height height :time time))
+
+        ;; 1. Fees recorded by the PREVIOUS block's transactions, distributed
+        ;;    against the power recorded in the commit we just saw. One block
+        ;;    late, exactly as Cosmos does it -- the commit for block N is only
+        ;;    known at N+1.
+        since (fees-through @conn)
+        {:keys [total through]} (account/collected-fees @conn since)
+
+        st1 (-> st0
+                stake/mint
+                (stake/allocate-block total commit))
+
+        ;; 2. Liveness before transactions: a validator jailed this block
+        ;;    should not then be paid for it.
+        st2 (reduce (fn [s [v {:keys [vote]}]] (stake/record-vote s v vote))
+                    st1 (sort-by (comp str key) commit))
+
+        ;; 3. Transactions. Each is priced, authorised and charged by the
+        ;;    boundary; `:apply` is what actually lands, including on refusal.
+        ;;
+        ;;    Staking intents are collected HERE, paired with the sender the
+        ;;    boundary authenticated, rather than queried back out of the
+        ;;    database afterwards. The sender of an intent is not a field on
+        ;;    it -- a field would be one the sender wrote.
+        intents (volatile! [])
+        results
+        (doall
+         (for [env txs]
+           (let [r (boundary/admit conn policy env)]
+             (when (seq (:apply r))
+               ;; Storage is a POST-condition: the transaction is applied
+               ;; speculatively, and rolled back as a whole if it leaves any
+               ;; account unable to cover its residency. Checking per-datom
+               ;; would forbid a transaction that grows and shrinks
+               ;; internally, which is legitimate.
+               (let [report (d/with @conn (:apply r))
+                     usage  (storage/usage-delta report (:sender env))
+                     short  (storage/check {:balances (into {} (for [[k _] usage]
+                                                                 [k (:balance (account/account @conn k) 0)]))
+                                            :usage usage
+                                            :rate (:storage-rate policy storage/default-rate)})]
+                 (if (seq short)
+                   ;; Refused for storage. The fee still applies -- a refusal
+                   ;; that wrote nothing would leave the nonce unspent.
+                   (let [refused (account/settle @conn
+                                                 {:sender (:sender env) :nonce (:nonce env) :tx-data []}
+                                                 {:schedule (:schedule policy)})]
+                     (d/transact conn (:apply refused)))
+                   (do
+                     (let [{:keys [tx-data]} (d/transact conn (:apply r))]
+                       (vswap! intents into
+                               (map (fn [i] [(:sender env) i]))
+                               (staking/intents tx-data)))))))
+             r)))
+
+        ;; 3b. Staking intents, applied in block order against the stake state
+        ;;     the transactions just produced. Pure: `apply-intents` reads a
+        ;;     balance function and returns the debits for the caller to
+        ;;     transact, so two validators applying the same block cannot
+        ;;     disagree through the database.
+        {st2b :state debits :debits intent-results :results}
+        (staking/apply-intents st2 (fn [ns] (:balance (account/account @conn ns) 0))
+                               @intents)
+        _ (when (seq debits)
+            (d/transact conn (staking/debit-tx-data @conn debits)))
+
+        ;; 4. Set changes AFTER everything that can alter stake.
+        st3 (-> st2b
+                stake/complete-validator-unbonding
+                stake/apply-set-changes)
+
+        ;; 5. Whether consensus is TOLD about them is a separate question from
+        ;;    whether the ledger applied them. See `default-epoch-length`.
+        ;;    `:last-set` only advances when updates are emitted, so a change
+        ;;    computed mid-epoch is not lost -- it accumulates into the diff
+        ;;    the boundary block reports.
+        epoch (:epoch-length policy default-epoch-length)
+        boundary? (or (<= epoch 1) (zero? (mod height epoch)))
+        ;; A jailed validator leaves immediately whatever the epoch says.
+        jailed-now (into #{} (comp (filter (fn [[_ v]] (:jailed? v))) (map key))
+                         (:validators st3))
+        left-by-jailing (into [] (comp (filter (fn [{:keys [id]}] (contains? jailed-now id)))
+                                       (filter (fn [{:keys [power]}] (zero? power))))
+                              (stake/consensus-updates st3))
+        updates (cond
+                  boundary? (stake/consensus-updates st3)
+                  (seq left-by-jailing) left-by-jailing
+                  :else [])
+        st4 (if (seq updates) (stake/commit-set st3) st3)]
+
+    (d/transact conn (save-stake-tx-data @conn st4 through))
+
+    ;; 6. The properties that must never be false, over the state we just
+    ;;    wrote. This THROWS on violation and the throw must not be caught:
+    ;;    see `skuld.conservation` on why a broken conservation law is a
+    ;;    node that should stop rather than a transaction to refuse.
+    ;;
+    ;;    Off is possible and is not the default. A node that skips them is
+    ;;    faster and will build silently on wrong state, which is the trade
+    ;;    Cosmos makes explicit by putting its equivalents behind a crisis
+    ;;    module rather than deleting them.
+    (when (:check-conservation? policy true)
+      (conservation/assert! @conn))
+
+    {:stake st4 :updates updates :results results :intents intent-results}))

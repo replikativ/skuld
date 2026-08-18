@@ -1,0 +1,139 @@
+(ns skuld.block-test
+  "The running system: several blocks, real transactions, persisted stake."
+  (:require [clojure.test :refer [deftest testing is]]
+            [clojure.core.async :refer [<!!]]
+            [datahike.api :as d]
+            [org.replikativ.geheimnis.sign :as sign]
+            [urd.crypto :as crypto]
+            [skuld.ledger.account :as account]
+            [skuld.ledger.authz :as authz]
+            [skuld.ident :as ident]
+            [skuld.ledger.rational :as r]
+            [skuld.ledger.stake :as stake]
+            [skuld.block :as block]))
+
+(def ^:private chain :block-test)
+
+(defn- kp [] (ident/identity!))
+(defn- hex [k] (:ns k))
+
+(defn- envelope [k nonce tx]
+  (let [sig (<!! (sign/sign (:private k) (authz/tx-digest chain (hex k) nonce tx)))]
+    {:chain chain :sender (hex k) :public-key (:public k)
+     :signature (crypto/bytes->base64 sig) :nonce nonce :tx-data tx}))
+
+(defn- node
+  "A validator's database, funded and with one bonded validator."
+  [alice bob]
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :write :keep-history? false}
+        _ (d/create-database cfg)
+        c (d/connect cfg)]
+    (d/transact c account/schema)
+    (d/transact c block/schema)
+    (d/transact c [{:db/ident (keyword (hex alice) "note")
+                    :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+    (d/transact c [{account/key-attr (hex alice) :urd.account/genesis (pr-str (:genesis alice)) :urd.account/balance 10000000 :urd.account/nonce 0}
+                   {account/key-attr (hex bob) :urd.account/genesis (pr-str (:genesis bob)) :urd.account/balance 10000000 :urd.account/nonce 0}])
+    c))
+
+(def ^:private policy {:chain chain})
+
+(defn- genesis-stake
+  "Bond one validator so blocks have a commit to be paid against."
+  [conn v]
+  (let [st (-> (stake/init)
+               (stake/create-validator v (r/of 1 10))
+               (stake/delegate :self v 5000000)
+               stake/apply-set-changes)]
+    (d/transact conn (block/save-stake-tx-data @conn st 0))
+    st))
+
+(deftest a-block-runs-end-to-end
+  (testing "transactions land, fees are charged, and the stake state persists
+            into the same database the app-hash covers."
+    (let [alice (kp) bob (kp)
+          c (node alice bob)
+          _ (genesis-stake c :v)
+          commit {:v {:power 5 :vote :commit}}
+          r (block/apply-block c policy
+                               {:height 1 :time 1000 :commit commit
+                                :txs [(envelope alice 1 [{:db/id -1 (keyword (hex alice) "note") "hello"}])]})]
+      (is (every? :ok? (:results r)) (pr-str (map (juxt :ok? :reason) (:results r))))
+      (is (= #{["hello"]} (d/q [:find '?n :where ['?e (keyword (hex alice) "note") '?n]] @c))
+          "the effect landed")
+      (is (< (:balance (account/account @c (hex alice))) 10000000) "and was paid for")
+      (is (= 1 (:nonce (account/account @c (hex alice)))))
+      (testing "stake state survives a reload from the database"
+        (is (= (:stake r) (block/load-stake @c stake/default-params)))))))
+
+(deftest fees-reach-the-validator-one-block-later
+  (testing "a commit for block N is only known at N+1, so fees are allocated
+            against the commit we just saw -- as Cosmos does it."
+    (let [alice (kp) bob (kp)
+          c (node alice bob)
+          _ (genesis-stake c :v)
+          commit {:v {:power 5 :vote :commit}}
+          r1 (block/apply-block c policy
+                                {:height 1 :time 1000 :commit commit
+                                 :txs [(envelope alice 1 [{:db/id -1 (keyword (hex alice) "note") "a"}])]})
+          r2 (block/apply-block c policy {:height 2 :time 2000 :commit commit :txs []})]
+      (is (zero? (get-in (:stake r1) [:validators :v :outstanding]))
+          "block 1 had no prior fees to distribute")
+      (is (pos? (get-in (:stake r2) [:validators :v :outstanding]))
+          "block 2 distributed block 1's fees"))))
+
+(deftest an-absent-validator-earns-nothing-across-a-real-block
+  (let [alice (kp) bob (kp)
+        c (node alice bob)
+        st (-> (stake/init)
+               (stake/create-validator :a (r/of 0 1)) (stake/delegate :s1 :a 5000000)
+               (stake/create-validator :b (r/of 0 1)) (stake/delegate :s2 :b 5000000)
+               stake/apply-set-changes)
+        _ (d/transact c (block/save-stake-tx-data @c st 0))
+        _ (block/apply-block c policy
+                             {:height 1 :time 1000
+                              :commit {:a {:power 5 :vote :commit} :b {:power 5 :vote :commit}}
+                              :txs [(envelope alice 1 [{:db/id -1 (keyword (hex alice) "note") "x"}])]})
+        r (block/apply-block c policy
+                             {:height 2 :time 2000
+                              :commit {:a {:power 5 :vote :commit} :b {:power 5 :vote :absent}}
+                              :txs []})]
+    (is (pos? (get-in (:stake r) [:validators :a :outstanding])) "the signer is paid")
+    (is (zero? (get-in (:stake r) [:validators :b :outstanding])) "the absentee is not")
+    (is (pos? (:community (:stake r))) "and its share went to the pool")))
+
+(deftest validator-power-is-queryable-from-datalog
+  (testing "the EDN blob is authoritative but opaque. The projection is what
+            lets an invariant gate on whether the sender is a validator."
+    (let [alice (kp) bob (kp)
+          c (node alice bob)
+          _ (genesis-stake c :v)]
+      (block/apply-block c policy {:height 1 :time 1000
+                                   :commit {:v {:power 5 :vote :commit}} :txs []})
+      (is (= #{[":v" 5]}
+             (d/q '[:find ?v ?p :where [?e :urd.stake/validator ?v] [?e :urd.stake/power ?p]] @c))))))
+
+(deftest two-nodes-given-the-same-blocks-agree-exactly
+  (testing "the property the whole design exists for. Two independent
+            databases, the same blocks, byte-identical stake state and
+            identical validator-set updates."
+    (let [alice (kp) bob (kp)
+          blocks (fn [c]
+                   (genesis-stake c :v)
+                   (let [commit {:v {:power 5 :vote :commit}}]
+                     (mapv (fn [h]
+                             (block/apply-block
+                              c policy
+                              {:height h :time (* h 1000) :commit commit
+                               :txs [(envelope alice h [{:db/id -1
+                                                         (keyword (hex alice) "note")
+                                                         (str "block-" h)}])]}))
+                           [1 2 3])))
+          a (blocks (node alice bob))
+          b (blocks (node alice bob))]
+      (is (= (mapv :stake a) (mapv :stake b)) "stake state identical")
+      (is (= (mapv :updates a) (mapv :updates b)) "and so are the set updates")
+      (is (= (mapv #(mapv (juxt :ok? :reason :fee) (:results %)) a)
+             (mapv #(mapv (juxt :ok? :reason :fee) (:results %)) b))
+          "and every transaction was decided the same way"))))

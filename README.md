@@ -1,0 +1,120 @@
+# skuld
+
+A permissionless ledger on [urd](https://github.com/replikativ/urd), where the
+database is [datahike](https://github.com/replikativ/datahike) and the smart
+contracts are Datalog.
+
+*Skuld is the third Norn, sister to Urðr. The name means **debt** — from Old
+Norse `skulu`, and sharing its root with English **should**. Urd decides what
+has become; skuld is what is owed. Both meanings are the subject matter: a
+ledger is obligations, and its contracts are invariants — statements of what
+should hold.*
+
+> **Status: pre-release, unaudited, no network.** The consensus layer is
+> reasonably settled; this is not. See `doc/backlog.md` for what is missing,
+> and the section below for what is known to be incomplete rather than merely
+> untested.
+
+## What it is
+
+A transaction is ordinary datahike transaction data, signed:
+
+```clojure
+{:chain :urd-net
+ :sender  "<hex of your genesis hash>"
+ :nonce   7
+ :tx-data [{:db/id "note" :<your-namespace>/text "hello"}]
+ :public-key <32 bytes>
+ :signature  "<base64url Ed25519>"}
+```
+
+and the whole boundary is one pipeline:
+
+```
+chain -> known sender -> key authorised by genesis -> signature
+      -> nonce -> funds -> ONE speculative transaction
+      -> write scope -> invariants -> charge
+```
+
+Each step is cheaper than the one after it and each can refuse alone, which is
+how a node is stopped from working hard for a message anyone can send.
+
+### Identity is a genesis hash, not a public key
+
+Your account namespace is the hash of a genesis record. That indirection is
+what lets an operational key rotate without your identity moving — the
+difference between this and the `did:key` / SSB model, where the key *is* the
+name and rotation means becoming somebody else.
+
+### Ownership is per row, and the protocol's rows are nobody's
+
+A hex namespace belongs to the key that owns it. Everything under `db`,
+`invariant`, `urd.account`, `urd.stake` and `rules` is protocol state that no
+sender may write. The one exception is `urd.stake.intent`, a **request**
+channel: writing one moves nothing, and the protocol re-validates every intent
+at the end of the block against state the sender does not control before any
+value moves.
+
+### Staking is an ordinary transaction
+
+```clojure
+[{:db/id "intent"
+  :urd.stake.intent/op :delegate
+  :urd.stake.intent/validator "<validator namespace>"
+  :urd.stake.intent/amount 3000000}]
+```
+
+No second envelope kind, no separate signing scheme. Solana is the precedent:
+its Stake Program was a builtin inside the validator and is now an ordinary
+program, so the runtime *reads* staking state rather than owning it.
+
+Rewards are F1 (O(1) in delegators), slashing is share-dilution, and validator
+set changes reach consensus at epoch boundaries — except jailing, which does
+not wait, because a jailed validator held in the set keeps taking proposer
+turns it will not answer.
+
+### Conservation laws are checked every block
+
+`skuld.conservation` states five properties over the stake projection and
+**halts the node** when one is false, the way Cosmos's crisis module does.
+They run after the block, so a violation is damage already done and refusing
+the current transaction would undo nothing.
+
+Each corresponds to a bug this codebase actually shipped and fixed.
+
+## Running the tests
+
+```
+clj -M:test
+```
+
+169 tests. One spawns three JVMs and compares their databases datom for datom,
+because determinism is the property the whole thing rests on and two replicas
+in one process share caches that make them agree for the wrong reason.
+
+## Known incomplete
+
+Not "untested" — *not built yet*, and the chain would behave wrongly if used:
+
+- **Unbonded principal is never returned.** `complete-unbonding` has no caller,
+  so a delegator's stake leaves their balance and does not come back.
+- **Collected fees are never paid out.** They are debited and accumulate.
+- **Storage rent is not enforced across transactions** — only per transaction,
+  so splitting writes evades the bound.
+- A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
+  repeatable, which is a denial-of-service lever.
+
+`doc/backlog.md` has the rest, with measurements.
+
+## Layout
+
+```
+src/skuld/            the chain: boundary, block, staking, invariants, epochs
+src/skuld/ledger/     the substrate: accounts, authz, ownership, cost, stake
+doc/interop/          a client and a light client, in Python, sharing no code
+```
+
+## License
+
+Copyright © 2026 Christian Weilbach. Distributed under the Eclipse Public
+License version 1.0.
