@@ -1,4 +1,4 @@
-# Writing a urd client in another language
+# Writing a skuld client in another language
 
 A urd transaction is a signed message. Everything a client must do reduces to
 producing the right bytes and signing them, and both halves are published
@@ -27,7 +27,7 @@ The signature covers the canonical CBOR encoding of
 
 `client.py` is a complete working client in about fifteen lines. Run it and it
 prints the message, the signature and the public key as hex; those exact values
-are pinned in `urd.ledger.interop-test`, so if that test ever fails, this
+are pinned in `skuld.ledger.interop-test`, so if that test ever fails, this
 document is what broke.
 
 ```
@@ -56,53 +56,6 @@ is verifying would provide no separation at all, so urd's boundary compares it
 against node configuration; a client that signs the wrong chain is refused
 before anything else happens.
 
-## Talking to a peer over a WebSocket
-
-`ws_client.py` connects to a running urd peer, subscribes to a topic, and
-publishes onto it — in Python, with no Clojure anywhere. What a client has to
-speak is small and each layer is either a standard or one file:
-
-| layer | what it is |
-|---|---|
-| transport | a plain WebSocket |
-| framing | 4-byte big-endian codec id, then the payload (`kabel.binary`) |
-| codec | `14` = CBOR, RFC 8949 (`kabel.binary.table`) |
-| keywords | CBOR tag 39 around the printed form, colon included |
-| protocol | the message maps in `kabel.pubsub.protocol` |
-
-The demo publishes an **unsigned** message and the peer accepts it, because the
-transport is open — kabel moves bytes. Authentication is a layer above, in
-`urd.consensus.runtime`, which seals outbound and unseals inbound messages
-before the state machine sees them. A validator running `Ed25519Auth` drops an
-unsigned envelope without comment. See the script's own docstring for the
-signed envelope shape.
-
-## Verifying a commit certificate
-
-The other direction: proving to yourself that a height was decided, without
-running a validator. `verify_certificate.py` is that check in one screen, and
-`certificate.json` is a real certificate urd produced.
-
-```
-python3 doc/interop/verify_certificate.py doc/interop/certificate.json
-```
-
-A vote attestation covers
-
-```clojure
-{:kind :urd/vote :chain "urd-testnet-1" :voter :v1 :payload [12 "block-12"]}
-```
-
-`:payload` is algorithm-defined and opaque to the signature layer: round-robin
-signs `[height proposal-id]`, Tendermint `[height round value-id]`, Bullshark a
-`header-id` that already digests the author and round.
-
-Two things to note. The certificate has **no height field** — the height is
-inside the signed payload, because a height beside the signatures is a number
-anyone can rewrite. And the quorum for a certificate is the **Byzantine**
-threshold, floor(2n/3)+1, not the crash-fault majority round-robin commits on;
-the two coincide at n=4 and diverge from n=5 on.
-
 ## What the node does with it
 
 In order, cheapest first, each able to refuse alone:
@@ -119,3 +72,10 @@ without your identity moving, and it is the difference between urd and the
 `did:key` / SSB model where the key *is* the name and rotation is a new
 identity. Register the genesis first; the node reads it from the account rather
 than from your message, so an unregistered sender is refused as unknown.
+
+## Where the rest went
+
+Verifying a COMMIT CERTIFICATE -- the proof that a height was decided -- is
+urd's, not skuld's, and lives in urd's own `doc/interop`. So does talking to a
+peer over a WebSocket. What is here is the half that is specific to this
+ledger: what a transaction is and what its signature covers.
