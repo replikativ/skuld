@@ -11,9 +11,8 @@ ledger is obligations, and its contracts are invariants — statements of what
 should hold.*
 
 > **Status: pre-release, unaudited, no network.** The consensus layer is
-> reasonably settled; this is not. See `doc/backlog.md` for what is missing,
-> and the section below for what is known to be incomplete rather than merely
-> untested.
+> reasonably settled; this is not. See **Known incomplete** below for what is
+> missing rather than merely untested.
 
 ## What it is
 
@@ -137,7 +136,7 @@ Not "untested" — *not built yet*, and the chain would behave wrongly if used:
 - A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
   repeatable, which is a denial-of-service lever.
 
-`doc/backlog.md` has the rest, with measurements.
+There is more, with measurements, in the internal backlog.
 
 ## Layout
 

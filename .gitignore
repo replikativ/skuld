@@ -2,3 +2,6 @@ target/
 .cpcache/
 .nrepl-port
 .internal/
+
+# Working notes, not documentation.
+.internal/
