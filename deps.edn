@@ -61,6 +61,27 @@
                       org.clojure/test.check {:mvn/version "1.1.1"}}
          :main-opts ["-m" "nrepl.cmdline"]}
 
+  ;; The transaction-cost prototype.
+  ;;
+  ;; A separate source root, and deliberately not on `:paths`, because it needs
+  ;; datahike's PLAN-CACHE branch rather than the mainline: costing requires the
+  ;; plan to be a function of the current database, and the released cache is
+  ;; keyed without a data component (datahike#963). `skuld.gas.replica` uses
+  ;; `datahike.query/*plan-cache?*`, which mainline datahike does not define, so
+  ;; folding this into the default paths would make the whole project
+  ;; unloadable for anyone without that worktree.
+  ;;
+  ;;   clj -M:gas-test
+  :gas {:extra-paths ["src-gas"]
+        :extra-deps {io.replikativ/datahike {:local/root "../datahike-plan-cache"}}}
+
+  :gas-test {:extra-paths ["src-gas" "test-gas"]
+             :extra-deps {io.replikativ/datahike {:local/root "../datahike-plan-cache"}
+                          io.github.cognitect-labs/test-runner
+                          {:git/tag "v0.5.1" :git/sha "dfb30dd"}
+                          org.clojure/test.check {:mvn/version "1.1.1"}}
+             :main-opts ["-m" "cognitect.test-runner" "-d" "test-gas"]}
+
   :format {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
            :main-opts ["-m" "cljfmt.main" "check"]}
 
