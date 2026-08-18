@@ -12,7 +12,7 @@
             [datahike.api :as d]
             [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
-            [kabel.identity :as kid]
+            [netz.identity :as nid]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]))
 
@@ -22,7 +22,7 @@
   "A test identity. `:public`/`:private` are the OPERATIONAL keypair; `:ns` is
   the namespace derived from the genesis, not from the key."
   []
-  (let [id (<!! (kid/generate-identity))]
+  (let [id (<!! (nid/generate-identity))]
     {:genesis (:genesis id)
      :ns (authz/namespace-for (:genesis id))
      :public (get-in id [:operational :public])

@@ -7,7 +7,7 @@
   rotation would be a database rewrite. A namespace is now the hash of a
   genesis record, and this is the smallest thing that produces one."
   (:require [clojure.core.async :refer [<!!]]
-            [kabel.identity :as kid]
+            [netz.identity :as nid]
             [skuld.ledger.authz :as authz]))
 
 (defn identity!
@@ -17,7 +17,7 @@
   transactions. The rotation keys stay in the genesis and sign nothing here,
   which is the point of having two."
   []
-  (let [id (<!! (kid/generate-identity))]
+  (let [id (<!! (nid/generate-identity))]
     {:genesis (:genesis id)
      :ns      (authz/namespace-for (:genesis id))
      :public  (get-in id [:operational :public])

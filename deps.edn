@@ -10,18 +10,17 @@
         ;; stake, and the moment it does, the consensus library has a ledger in
         ;; it.
         ;;
-        ;; `../urd-core`, not `../urd`, and only because of where the code
-        ;; currently sits: both are checkouts of replikativ/urd, and the work
-        ;; skuld needs is on the `core-protocol` branch in `urd-core` while
-        ;; `../urd` is still on `main`. Pointed at `../urd` today this does not
-        ;; even load -- stale `main` predates `urd.wire` and does not carry the
-        ;; geheimnis dependency.
+        ;; A sibling checkout of https://github.com/replikativ/urd, so the
+        ;; expected layout is:
         ;;
-        ;; Once `core-protocol` reaches `main`, this becomes `../urd` and
-        ;; nothing else changes. Note the three-JVM determinism test spawns a
-        ;; plain `clojure -M` subprocess, so a `-Sdeps` override does NOT reach
-        ;; it -- that test is only green when this coordinate is right.
-        io.replikativ/urd {:local/root "../urd-core"}
+        ;;     .../urd      git clone git@github.com:replikativ/urd.git
+        ;;     .../skuld    this repository
+        ;;
+        ;; A local root rather than a released coordinate while both move
+        ;; together. Note the three-JVM determinism test spawns a plain
+        ;; `clojure -M` subprocess, so a `-Sdeps` override does NOT reach it --
+        ;; that test is only meaningful when this coordinate is right.
+        io.replikativ/urd {:local/root "../urd"}
 
         ;; The database. skuld's state IS a datahike database: transactions are
         ;; datoms, guards are Datalog, and the app-hash covers what is stored.
@@ -30,7 +29,23 @@
         ;; Self-certifying identity. An account namespace is the hash of a
         ;; genesis record, not of a public key -- which is what lets an
         ;; operational key rotate without the identity moving.
-        org.replikativ/kabel {:local/root "../kabel"}
+        ;;
+        ;; `netz`, not `kabel`. The identity module moved there when the p2p
+        ;; overlay was factored out, and in kabel it only ever lived on an
+        ;; unmerged branch -- so anyone who cloned kabel and got `main` could
+        ;; not build this project at all. `netz.identity` is self-contained
+        ;; (geheimnis, not kabel) and its API is identical: `generate-identity`,
+        ;; `peer-id`, `peer-id-bytes`, `genesis-authorises?`.
+        io.replikativ/netz {:local/root "../netz"}
+
+        ;; Pinned explicitly to break a conflict rather than because skuld uses
+        ;; it directly: urd depends on released kabel and netz on a local
+        ;; checkout, and tools.deps cannot compare `:local/root` against
+        ;; `:mvn/version`. The released one wins here because skuld uses netz
+        ;; for IDENTITY only -- which is self-contained, on geheimnis rather
+        ;; than kabel -- so netz's transport seam, the reason it pins a local
+        ;; checkout, is never loaded by this project.
+        org.replikativ/kabel {:mvn/version "0.3.107"}
 
         ;; Invariants: the Datalog guard machinery skuld's contracts are
         ;; written in.

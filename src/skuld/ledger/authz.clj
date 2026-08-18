@@ -99,7 +99,7 @@
   and an alphabetic one cannot collide, so a user key can never name a system
   attribute however it is constructed."
   (:require [clojure.core.async :refer [go <!]]
-            [kabel.identity :as kid]
+            [netz.identity :as nid]
             [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
             [skuld.ledger.cost :as cost]
@@ -112,7 +112,7 @@
 (defn namespace-for
   "The attribute namespace owned by a `genesis` record.
 
-  The hex of `kabel.identity/peer-id-bytes` -- a hash of the genesis, not of a
+  The hex of `netz.identity/peer-id-bytes` -- a hash of the genesis, not of a
   key. 64 characters, so everything downstream that reasons about a
   \"64-hex-char namespace\" is unchanged.
 
@@ -136,7 +136,7 @@
   Replace the operational keys and the namespace does not move, because the
   namespace was never the key."
   [genesis]
-  (crypto/bytes->hex (kid/peer-id-bytes genesis)))
+  (crypto/bytes->hex (nid/peer-id-bytes genesis)))
 
 (defn authorised?
   "May `public-key` sign for `sender`, given `genesis`?
@@ -150,7 +150,7 @@
   (boolean
    (and (some? genesis)
         (= sender (namespace-for genesis))
-        (kid/genesis-authorises? genesis public-key (kid/peer-id genesis)))))
+        (nid/genesis-authorises? genesis public-key (nid/peer-id genesis)))))
 
 (defn key-namespace?
   "Is `s` shaped like a key-owned namespace?

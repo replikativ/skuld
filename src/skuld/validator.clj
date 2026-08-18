@@ -29,7 +29,7 @@
   (:require [clojure.core.async :refer [<!!]]
             [clojure.edn]
             [clojure.string]
-            [kabel.identity :as kid]
+            [netz.identity :as nid]
             [datahike.api :as d]
             [hasch.core :as hasch]
             [org.replikativ.geheimnis.sign :as sign]
@@ -67,7 +67,7 @@
 (defn new-identity
   "A fresh identity in the shape the harness passes around."
   []
-  (let [id (<!! (kid/generate-identity))]
+  (let [id (<!! (nid/generate-identity))]
     {:public (get-in id [:operational :public])
      :private (get-in id [:operational :private])
      :genesis (:genesis id)

@@ -82,6 +82,39 @@ the current transaction would undo nothing.
 
 Each corresponds to a bug this codebase actually shipped and fixed.
 
+## Setting up
+
+skuld builds against sibling checkouts, so the expected layout is:
+
+```
+.../urd              git clone git@github.com:replikativ/urd.git
+.../netz             git clone git@github.com:replikativ/netz.git
+.../datahike         git clone git@github.com:replikativ/datahike.git
+.../kontor           git clone git@github.com:replikativ/kontor.git
+.../datalog-parser   git clone git@github.com:replikativ/datalog-parser.git
+.../skuld            this repository
+```
+
+**All of them on their default branch** — verified, not assumed: the full suite
+passes with every dependency checked out at `main`.
+
+One extra step, and it is datahike's rather than skuld's. datahike generates
+part of its Java API and the generated source is not tracked, so a fresh clone
+needs:
+
+```
+cd ../datahike && bb codegen-java
+```
+
+Without it you get `Error building classpath. The following libs must be
+prepared before use: [io.replikativ/datahike]`, which does not say what to do.
+
+Identity comes from **netz**, not kabel. It lived in kabel once, only ever on an
+unmerged branch, so anyone who cloned kabel and got `main` could not build this
+at all. `netz.identity` is self-contained — geheimnis, not kabel — and kabel is
+pinned here to its released version purely to break a `:local/root` versus
+`:mvn/version` conflict between urd and netz.
+
 ## Running the tests
 
 ```
