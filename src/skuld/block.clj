@@ -49,6 +49,7 @@
             [skuld.ledger.stake :as stake]
             [skuld.ledger.storage :as storage]
             [skuld.boundary :as boundary]
+            [skuld.deploy :as deploy]
             [skuld.conservation :as conservation]
             [skuld.staking :as staking]))
 
@@ -429,7 +430,12 @@
         results
         (doall
          (for [env txs]
-           (let [r (boundary/admit conn policy env)]
+           (let [r (cond
+                     (and (contains? env :registration) (contains? env :tx-data))
+                     {:ok? false :reason :ambiguous-envelope :fee 0 :apply []}
+                     (contains? env :registration)
+                     (deploy/admit-block-registration @conn policy env)
+                     :else (boundary/admit conn policy env))]
              (if-not (seq (:apply r))
                r
                ;; Storage is a POST-condition: the transaction is applied

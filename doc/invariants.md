@@ -6,7 +6,74 @@ that attribute, the query runs; if it is false, the transaction is refused.
 This is datopia's model: you install an attribute, and you install the invariant
 that guards it.
 
-## Four sources
+## Signed deployment through a block
+
+Install `skuld.guard/schema` at chain genesis to enable the v1 registry.
+An account may bind one immutable predicate to an existing `:db.type/long`
+attribute in its own identity namespace. For example, given the funded
+account namespace `sender`, build the registration as follows.
+
+```clojure
+{:guards (keyword sender "level")
+ :query  '[:find ?value . :in ?value :where [(> ?value 0)]]}
+```
+
+Sign `(skuld.guard/registration-digest chain sender nonce registration)`
+and put the registration in the envelope's `:registration` field.
+Ordinary signed transactions use `:tx-data`. Block order determines when a
+guard takes effect, including later writes in the same block. A successful
+installation costs 10,000 units. An authenticated duplicate at the next nonce
+costs the base fee and leaves the original binding intact.
+
+The v1 grammar admits one comparison of `?value` against a signed 64-bit
+integer literal. Operators are `<`, `<=`, `=`, `>=` and `>`.
+Each asserted value in the produced transaction datoms must satisfy the
+predicate. If any fails, the entire user write is refused with the ordinary
+refusal fee and nonce change. Retractions are permitted. Existing values
+are grandfathered. Installation time is independent of the attribute's
+existing data. Evaluation walks the produced datoms, sorts the distinct
+attributes for stable receipt ordering, and looks up each binding by its indexed attribute.
+
+The devnet runs a fixed equal-weight committee in one JVM. The client pins
+the public roster supplied by the local launcher, verifies Ed25519 precommits
+on each proposal and re-executes every block in its own JVM. Account and
+storage state are disposable. The demo assumes an empty rewards commit map
+and a fixed logical time per block; it does not exercise staking economics.
+Run it with `bin/check-guard-devnet`. To inspect the requests and receipts
+yourself, start each role in its own terminal with the same fresh private
+directory. In the first terminal:
+
+```sh
+dir=$(mktemp -d)
+echo "$dir"
+clojure -M:guard-devnet validators "$dir"
+```
+
+In the second terminal, substitute the printed directory:
+
+```sh
+clojure -M:guard-devnet client /path/to/private-directory
+```
+
+The client waits for deployment finality before submitting the writes.
+`receipt-1` and `receipt-2` are EDN files containing the certified proposals
+from height zero, transaction outcomes and the account read. Only public
+key material is exchanged. A REPL client can use `publish!` to submit
+successive `request-N` files and `receive!` to read their receipts; the
+validator process exits on `stop` or after 90 seconds of inactivity. The
+socket demo accepts the funded account's registrations and writes to its
+`level` attribute. General ledger applications supply their own admission
+schema. The local directory acts as the trusted channel for the initial roster.
+
+## Trusted four-source guards
+
+The remaining sections describe the earlier Kontor-compatible guard format.
+Trusted genesis code can install those guards directly. Their deployment
+helper and experimental rule-program metadata stay outside signed block
+registration. The live legacy evaluator reads the query and the four sources;
+it does not resolve stored rule programs as a fifth argument.
+
+### Four sources
 
 A guard is evaluated against four databases at once:
 
@@ -120,13 +187,6 @@ recursive  500,000
 
 You may guard attributes in your own namespace freely. Anything else is
 governance.
-
-## Not wired
-
-**`admit-registration` has no caller.** It validates, prices and produces the
-installation transaction, and nothing in the block pipeline routes a
-registration envelope to it. A guard can only reach the database today by a
-direct `d/transact` at genesis — which is what every test does.
 
 ## See also
 

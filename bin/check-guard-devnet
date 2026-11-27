@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+pid=
+cleanup() {
+  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+  rm -rf -- "$dir"
+}
+trap cleanup EXIT
+clojure -M:guard-devnet validators "$dir" >"$dir/validators.log" 2>&1 &
+pid=$!
+if ! clojure -M:guard-devnet client "$dir"; then
+  tail -60 "$dir/validators.log" >&2
+  exit 1
+fi
+wait "$pid"
+pid=

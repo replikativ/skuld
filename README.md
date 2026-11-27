@@ -111,6 +111,16 @@ The ledger uses Urd for consensus, Netz for identity and Datahike for storage.
 All three resolve from Clojars. The optional gas prototype uses a separate
 Datahike checkout as described in `deps.edn`.
 
+## Try a signed contract locally
+
+Run `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
+identity, funds its account at local genesis, and submits a signed deployment,
+two writes and a replay. Four Tendermint validators execute the batch on
+independent databases. The client verifies the quorum certificate for every
+height from genesis and replays the history to check the receipts and balance.
+The drill uses a private temporary directory for client submission and
+localhost WebSockets between validators. [Contract syntax and semantics](doc/invariants.md)
+
 ## Running the tests
 
 ```
@@ -192,9 +202,8 @@ Not "untested" — *not built yet*, and the chain would behave wrongly if used:
   so splitting writes evades the bound.
 - A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
   repeatable, which is a denial-of-service lever.
-- **Guard registration has no path through a block.** `deploy/admit-registration`
-  validates and prices a registration and nothing calls it, so an invariant can
-  only reach the database by a direct `d/transact` at genesis.
+- On-chain guard deployment currently supports integer value predicates. The four-source
+  guard and rule-program registration API is limited to trusted local installation.
 - Equivocation and unjailing are likewise unreachable from a block:
   `stake/handle-equivocation` and `stake/unjail` have no callers, so slashing
   for a double-sign is state-level machinery with nothing driving it.
