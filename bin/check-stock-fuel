@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ -f ../datahike-stock-fuel/src/datahike/query.cljc ]] || {
+  echo "Expected the matching Datahike experiment in ../datahike-stock-fuel" >&2
+  exit 1
+}
+run=(clojure -Sdeps '{:paths ["src" "dev" "../datahike-stock-fuel/src"]}' -M -m skuld.stock-devnet)
+dir=$(mktemp -d)
+pid=
+cleanup() {
+  if [[ -n "$pid" ]]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$dir"
+}
+trap cleanup EXIT
+"${run[@]}" validators "$dir" >"$dir/validators.log" 2>&1 &
+pid=$!
+if ! "${run[@]}" client "$dir"; then
+  tail -60 "$dir/validators.log" >&2
+  exit 1
+fi
+wait "$pid"
+pid=
+"${run[@]}" replay "$dir"

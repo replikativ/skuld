@@ -391,6 +391,17 @@
                      [?e :urd.stake/fees-through ?t]] db))
       0))
 
+(defn- storage-refusal [db policy env admission]
+  (if (contains? env :application)
+    ;; The callback already did the metered work. Discard application writes,
+    ;; retaining its authenticated fee and nonce when the storage check fails.
+    (let [{:keys [eid balance nonce]} (account/account db (:sender env))]
+      (assoc (dissoc admission :apply)
+             :apply (account/charge-tx-data db {:from-eid eid :from-balance balance
+                                               :from-nonce nonce :fee (:fee admission)})))
+    (account/settle db {:sender (:sender env) :nonce (:nonce env) :tx-data []}
+                    {:schedule (:schedule policy)})))
+
 (defn apply-block
   "Apply one block. Returns `{:stake s :updates u :results [...]}`.
 
@@ -431,8 +442,12 @@
         (doall
          (for [env txs]
            (let [r (cond
-                     (and (contains? env :registration) (contains? env :tx-data))
+                     (> (count (select-keys env [:registration :tx-data :application])) 1)
                      {:ok? false :reason :ambiguous-envelope :fee 0 :apply []}
+                     (contains? env :application)
+                     (if-let [admit (:admit-application policy)]
+                       (admit @conn policy env)
+                       {:ok? false :reason :unsupported-application :fee 0 :apply []})
                      (contains? env :registration)
                      (deploy/admit-block-registration @conn policy env)
                      :else (boundary/admit conn policy env))]
@@ -460,9 +475,7 @@
                    ;; base fee -- measured at a reported 201,366 against an
                    ;; actual 1,164. Anything reconciling on these results, an
                    ;; indexer or a fee audit, disagreed with the ledger.
-                   (let [refused (account/settle @conn
-                                                 {:sender (:sender env) :nonce (:nonce env) :tx-data []}
-                                                 {:schedule (:schedule policy)})]
+                   (let [refused (storage-refusal @conn policy env r)]
                      (d/transact conn (:apply refused))
                      (assoc refused :ok? false :reason :insufficient-storage
                             :shortfall (vec short)))

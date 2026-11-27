@@ -107,7 +107,7 @@
     {:account (select-keys (account/account @c sender) [:balance :nonce])
      :values (d/q [:find '?v :where ['?e (keyword sender "level") '?v]] @c)}))
 
-(defn verify-history! [db chain committee history submitted]
+(defn replay-history! [apply-value! db chain committee history submitted]
   (ensure! (and (= 4 (count committee)) (vector? history) (seq history))
            "Missing committee or certified history")
   (ensure! (= (vec (range 1 (inc (count submitted))))
@@ -144,7 +144,7 @@
               fees (+ fees (reduce + (map :fee results)))]
           (try
             (ensure! (= n (get-in (peek history) [:proposal :request])) "Wrong final request")
-            (ensure! (= results (verify-history! db chain committee history submitted))
+            (ensure! (= results (replay-history! apply-value! db chain committee history submitted))
                      "Receipt differs from independent execution")
             (ensure! (= ledger (state db genesis)) "Ledger read differs from independent execution")
             (if (= n 1)
@@ -160,7 +160,7 @@
             (recur (inc n) submitted fees)
             (publish! dir "stop" true)))))))
 
-(defn validators! [dir]
+(defn run-validators! [dir {:keys [open-ledger demo-batch? apply-value! state]}]
   (let [{:keys [genesis chain]} (receive! dir "genesis")
         ids (vec (repeatedly 4 random-uuid))
         pairs (zipmap ids (repeatedly 4 #(<!! (auth/generate-keypair))))
@@ -227,6 +227,10 @@
       (finally
         (doseq [id (reverse ids) :let [n (@nodes id)] :when n] (<?? S (validator/stop-validator! n)))
         (doseq [c (vals dbs)] (d/release c))))))
+
+(defn validators! [dir]
+  (run-validators! dir {:open-ledger open-ledger :demo-batch? demo-batch?
+                        :apply-value! apply-value! :state state}))
 
 (defn -main [mode dir]
   (case mode "client" (client! dir) "validators" (validators! dir))
