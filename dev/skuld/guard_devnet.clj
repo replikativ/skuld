@@ -1,0 +1,234 @@
+(ns skuld.guard-devnet
+  "Local four-validator integration exercise. Client and validators use
+  separate JVMs. A private directory carries the genesis, request and receipt."
+  (:require [clojure.core.async :refer [<!!]]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [datahike.api :as d]
+            [org.replikativ.geheimnis.sign :as sign]
+            [skuld.block :as block]
+            [skuld.guard :as guard]
+            [skuld.ledger.account :as account]
+            [skuld.ledger.authz :as authz]
+            [skuld.validator :as wallet]
+            [superv.async :refer [S <??]]
+            [urd.consensus.algorithms.tendermint :as tm]
+            [urd.consensus.attest :as attest]
+            [urd.consensus.auth :as auth]
+            [urd.consensus.validator :as validator]
+            [urd.crypto :as crypto])
+  (:import [java.nio.file Files StandardCopyOption]
+           [java.net ServerSocket]))
+
+(defn ensure! [condition message]
+  (when-not condition (throw (ex-info message {}))))
+
+(defn await! [f]
+  (let [end (+ (System/nanoTime) 90000000000)]
+    (loop []
+      (or (f) (do (ensure! (< (System/nanoTime) end) "Devnet timed out")
+                  (Thread/sleep 50)
+                  (recur))))))
+
+(defn publish! [dir name value]
+  (let [temp (io/file dir (str name ".tmp"))]
+    (spit temp (pr-str value))
+    (Files/move (.toPath temp) (.toPath (io/file dir name))
+                (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))))
+
+(defn receive! [dir name]
+  (let [file (io/file dir name)]
+    (await! #(when (.isFile file) (edn/read-string (slurp file))))))
+
+(defn open-ledger [genesis]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
+             :keep-history? false}
+        sender (authz/namespace-for genesis)]
+    (d/create-database cfg)
+    (let [c (d/connect cfg)]
+      (doseq [schema [account/schema block/schema guard/schema
+                      [{:db/ident (keyword sender "level")
+                        :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]]]
+        (d/transact c schema))
+      (d/transact c [{account/key-attr sender :urd.account/genesis (pr-str genesis)
+                      :urd.account/balance 10000000 :urd.account/nonce 0}])
+      c)))
+
+(defn envelopes [id chain]
+  (let [sender (:ns id)
+        level (keyword sender "level")
+        registration {:guards level :query (guard/predicate-query '> 0)}
+        sign-envelope (fn [nonce data digest]
+                        (merge data {:chain chain :sender sender :nonce nonce
+                                     :public-key (crypto/bytes->base64 (:public id))
+                                     :signature (crypto/bytes->base64 (<!! (sign/sign (:private id) digest)))}))
+        write-tx (fn [nonce n]
+                   (let [ops [{:db/id "new" level n}]]
+                     (sign-envelope nonce {:tx-data ops} (authz/tx-digest chain sender nonce ops))))
+        valid (write-tx 2 7)]
+    [(sign-envelope 1 {:registration registration} (guard/registration-digest chain sender 1 registration))
+     valid (write-tx 3 -4) valid]))
+
+(defn demo-batch?
+  "The socket adapter admits signed registrations and single long-valued level writes."
+  [genesis chain body]
+  (and (string? body) (<= (count body) 16384)
+       (try
+         (let [txs (edn/read-string body)
+               sender (authz/namespace-for genesis)
+               attr (keyword sender "level")
+               common #{:sender :chain :nonce :signature :public-key}]
+           (and (vector? txs) (<= (count txs) 16)
+                (every?
+                 (fn [{:keys [registration tx-data] :as env}]
+                   (and (= sender (:sender env)) (= chain (:chain env))
+                        (pos-int? (:nonce env)) (string? (:signature env))
+                        (= 32 (count (crypto/base64->bytes (:public-key env))))
+                        (if registration
+                          (and (= (conj common :registration) (set (keys env)))
+                               (= attr (:guards registration))
+                               (some? (guard/compile-registration registration)))
+                          (and (= (conj common :tx-data) (set (keys env)))
+                               (vector? tx-data) (= 1 (count tx-data))
+                               (= #{:db/id attr} (set (keys (first tx-data))))
+                               (= "new" (:db/id (first tx-data)))
+                               (int? (get (first tx-data) attr))))))
+                 txs)))
+         (catch Exception _ false))))
+
+(defn apply-value! [c chain {:keys [height batch]}]
+  (let [txs (mapv #(update % :public-key crypto/base64->bytes) (edn/read-string batch))
+        result (block/apply-block c {:chain chain} {:height (inc height) :time (* 1000 (inc height))
+                                                    :commit {} :txs txs})]
+    (mapv #(select-keys % [:ok? :reason :fee]) (:results result))))
+
+(defn state [c genesis]
+  (let [sender (authz/namespace-for genesis)]
+    {:account (select-keys (account/account @c sender) [:balance :nonce])
+     :values (d/q [:find '?v :where ['?e (keyword sender "level") '?v]] @c)}))
+
+(defn verify-history! [db chain committee history submitted]
+  (ensure! (and (= 4 (count committee)) (vector? history) (seq history))
+           "Missing committee or certified history")
+  (ensure! (= (vec (range 1 (inc (count submitted))))
+              (into [] (comp (map #(get-in % [:proposal :request])) (remove zero?)) history))
+           "Missing, repeated or out-of-order request")
+  (reduce-kv
+   (fn [_ height {:keys [proposal votes round]}]
+     (let [id (:id proposal)
+           certificate (attest/certificate
+                        {:chain chain :payload (tm/vote-payload height round id)
+                         :votes (update-vals votes crypto/base64->bytes)})]
+       (ensure! (and (= height (:height proposal)) (nat-int? round)
+                     (tm/valid-content-id? proposal)
+                     (= (get submitted (:request proposal) "[]") (:batch proposal))
+                     (:valid? (<!! (attest/verify-certificate certificate committee))))
+                "Invalid history, submitted batch or commit certificate")
+       (apply-value! db chain proposal)))
+   nil history))
+
+(defn client! [dir]
+  (let [id (wallet/new-identity)
+        genesis (:genesis id)
+        chain (random-uuid)
+        [registration & writes] (envelopes id chain)
+        batches [(pr-str [registration]) (pr-str (vec writes))]]
+    (publish! dir "genesis" {:genesis genesis :chain chain})
+    (let [committee (update-vals (receive! dir "committee") crypto/base64->bytes)]
+      (loop [n 1 submitted {} fees 0]
+        (let [batch (nth batches (dec n))
+              submitted (assoc submitted n batch)
+              _ (publish! dir (str "request-" n) batch)
+              {:keys [history results ledger]} (receive! dir (str "receipt-" n))
+              db (open-ledger genesis)
+              fees (+ fees (reduce + (map :fee results)))]
+          (try
+            (ensure! (= n (get-in (peek history) [:proposal :request])) "Wrong final request")
+            (ensure! (= results (verify-history! db chain committee history submitted))
+                     "Receipt differs from independent execution")
+            (ensure! (= ledger (state db genesis)) "Ledger read differs from independent execution")
+            (if (= n 1)
+              (ensure! (= [true] (mapv :ok? results)) "Deployment failed")
+              (do
+                (ensure! (= [true false false] (mapv :ok? results)) "Unexpected transaction outcomes")
+                (ensure! (= [nil :invariant-violated :bad-nonce] (mapv :reason results)) "Unexpected refusal")
+                (ensure! (= {:account {:nonce 3 :balance (- 10000000 fees)} :values #{[7]}} ledger)
+                         "Unexpected balance, nonce or stored value")))
+            (println (pr-str {:verified-height (dec (count history)) :receipts results :state ledger}))
+            (finally (d/release db)))
+          (if (< n (count batches))
+            (recur (inc n) submitted fees)
+            (publish! dir "stop" true)))))))
+
+(defn validators! [dir]
+  (let [{:keys [genesis chain]} (receive! dir "genesis")
+        ids (vec (repeatedly 4 random-uuid))
+        pairs (zipmap ids (repeatedly 4 #(<!! (auth/generate-keypair))))
+        pubs (update-vals pairs :public)
+        pending (atom nil)
+        port (with-open [s (ServerSocket. 0)] (.getLocalPort s))
+        dbs (zipmap ids (repeatedly 4 #(open-ledger genesis)))
+        outcomes (atom {})
+        nodes (atom {})]
+    (try
+      (doseq [peer ids]
+        (let [first? (= peer (first ids))
+              creds {:peer-id peer :chain chain :private-key (:private (pairs peer)) :public-keys pubs}
+              config (merge (attest/attestations creds)
+                            (if first? {:port port} {:connect-to (str "ws://localhost:" port)})
+                            {:peer-id peer :auth creds :network-type :kabel :node (tm/make)
+                             :validators ids :validator-set (zipmap ids (repeat nil))
+                             :valid-fn (fn [v] (and (= #{:height :request :batch :id} (set (keys v)))
+                                                     (tm/valid-content-id? v)
+                                                     (demo-batch? genesis chain (:batch v))))
+                             :valid-at-height? (fn [h v]
+                                                 (and (= h (:height v))
+                                                      (if (= "[]" (:batch v))
+                                                        (= 0 (:request v))
+                                                        (= (:request v) (inc (get-in @outcomes [peer :proposal :request] 0))))))
+                             :on-propose (fn [{:keys [height]}]
+                                           (let [request @pending
+                                                 ready? (and first? request
+                                                             (> (:request request) (get-in @outcomes [peer :proposal :request] 0)))
+                                                 v (assoc (if ready? request {:request 0 :batch "[]"}) :height height)]
+                                             (assoc v :id (tm/content-id v))))
+                             :on-finalize (fn [vertices]
+                                            (doseq [v vertices]
+                                              (let [results (apply-value! (dbs peer) chain v)]
+                                                (when (seq results)
+                                                  (swap! outcomes assoc peer {:proposal v :results results
+                                                                              :ledger (state (dbs peer) genesis)})))))})]
+          (swap! nodes assoc peer (<?? S (validator/start-validator! config)))
+          (Thread/sleep 350)))
+      (publish! dir "committee" (update-vals pubs crypto/bytes->base64))
+      (loop [n 1]
+        (let [file (io/file dir (str "request-" n))
+              action (await! #(cond (.isFile (io/file dir "stop")) :stop (.isFile file) :submit))]
+          (when (= :submit action)
+            (let [batch (edn/read-string (slurp file))]
+              (ensure! (and (not= "[]" batch) (demo-batch? genesis chain batch)) "Invalid devnet request")
+              (reset! pending {:request n :batch batch}))
+            (await! #(every? (fn [peer] (= n (get-in @outcomes [peer :proposal :request]))) ids))
+            (ensure! (apply = (vals @outcomes)) "Validator receipts or states disagree")
+            (let [{:keys [proposal] :as outcome} (get @outcomes (first ids))
+                  h (:height proposal)
+                  st (await! #(let [st (validator/get-state (get @nodes (first ids)))]
+                                (when (get-in st [:certificates h]) st)))
+                  history (mapv (fn [height]
+                                  (let [value (get-in st [:decisions height])
+                                        cert (get-in st [:certificates height])]
+                                    (ensure! (and value cert (= (:id value) (:value-id cert)))
+                                             "Missing certified history")
+                                    {:proposal value :round (:round cert)
+                                     :votes (update-vals (:votes cert) crypto/bytes->base64)}))
+                                (range (inc h)))]
+              (publish! dir (str "receipt-" n) (assoc (dissoc outcome :proposal) :history history)))
+            (recur (inc n)))))
+      (finally
+        (doseq [id (reverse ids) :let [n (@nodes id)] :when n] (<?? S (validator/stop-validator! n)))
+        (doseq [c (vals dbs)] (d/release c))))))
+
+(defn -main [mode dir]
+  (case mode "client" (client! dir) "validators" (validators! dir))
+  (shutdown-agents)
+  (System/exit 0))

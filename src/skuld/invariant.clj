@@ -58,6 +58,7 @@
   wall. This namespace is what lets urd proceed without blocking on that."
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
+            [skuld.guard :as guard]
             [kontor.invariant :as kinv]))
 
 (def ^:private holds?
@@ -132,7 +133,7 @@
   ;; transaction must be one kontor would have accepted. Throws, which the
   ;; boundary turns into a refusal.
   (assert-registrations-valid! (:tx-data report))
-  (into []
+  (into (vec (guard/violations @conn (:tx-data report)))
         (keep (fn [a]
                 (when-let [q (d/q rule-query @conn a)]
                   ;; A guard that throws is a guard that FAILED. Treating a
@@ -142,4 +143,4 @@
                   (when-not (try (holds? q conn tx-data schema)
                                  (catch Throwable _ false))
                     {:attribute a :query q}))))
-        (touched-attributes report)))
+        (sort (touched-attributes report))))
