@@ -156,7 +156,7 @@
   (boolean
    (and (some? genesis)
         (= sender (namespace-for genesis))
-        (nid/genesis-authorises? genesis public-key (nid/peer-id genesis)))))
+        (nid/genesis-authorises? genesis public-key (nid/authority-id genesis)))))
 
 (defn key-namespace?
   "Is `s` shaped like a key-owned namespace?

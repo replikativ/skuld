@@ -88,12 +88,15 @@
 (defn value
   "The value to propose: `payload` plus any pending validator updates.
 
+  Only the ledger supplies `:validator-updates`. Compute a Tendermint content
+  ID after this function returns so the digest covers the final updates.
+
   `:validator-updates` is attached only when there are some. An empty vector
   would be harmless -- every `activate-updates` guards with `seq` -- but it
   would also appear in the app-hash of every block, and a field that is
   present-but-empty in almost every block is one a reader learns to skip."
   [{:keys [pending]} payload]
-  (cond-> payload
+  (cond-> (dissoc payload :validator-updates)
     (seq pending) (assoc :validator-updates pending)))
 
 (defn value-fn

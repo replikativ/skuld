@@ -30,6 +30,7 @@
             [datahike.api :as d]
             [urd.consensus.sim :as sim]
             [urd.consensus.algorithms.round-robin :as rr]
+            [urd.consensus.algorithms.tendermint :as tm]
             [skuld.ledger.account :as account]
             [skuld.ledger.rational :as r]
             [skuld.ledger.stake :as stake]
@@ -84,23 +85,31 @@
   This is the ABCI shape: consensus decides, every node applies, every node
   computes the same updates, and each attaches its own to the next value it
   proposes. Nobody takes another node's word for what the set should be."
-  [absent ticks]
+  [algorithm absent ticks]
   (let [drivers (atom (into {} (map (fn [v] [v (mc/driver (conn!) {:chain :urd-net
                                                                    :stake-params params})]))
                             validators))
         applied (atom (zipmap validators (repeat 0)))
-        nodes (into {} (map (fn [v] [v (rr/create (zipmap validators (repeat nil)))]))
-                    validators)
-        atts (rr/test-attestations)
+        tendermint? (= algorithm :tendermint)
+        nodes (zipmap validators (repeatedly #(if tendermint?
+                                                (tm/make)
+                                                (rr/create (zipmap validators (repeat nil))))))
+        powers (stake/active-set (block/load-stake @(get-in @drivers [:v1 :conn]) params))
+        opts (if tendermint?
+               {:valid-fn tm/valid-content-id? :powers powers}
+               (rr/test-attestations))
+        proposal (mc/value-fn drivers (fn [sim peer _]
+                                       {:snapshot-id (str "b-" (:tick sim) "-" (name peer))}))
         s0 (sim/make
             {:seed 7 :nodes nodes
-             :node-config (into {} (map (fn [v] [v (merge atts {:peer-id v
+             :node-config (into {} (map (fn [v] [v (merge opts {:peer-id v
                                                                 :validators validators})]))
                                 validators)
-             :config {:value-fn (mc/value-fn
-                                 drivers
-                                 (fn [sim peer _ctx]
-                                   {:snapshot-id (str "b-" (:tick sim) "-" (name peer))}))}})]
+             :config {:value-fn (if tendermint?
+                                  (fn [sim peer ctx]
+                                    (let [v (proposal sim peer ctx)]
+                                      (assoc v :id (tm/content-id v))))
+                                  proposal)}})]
     (loop [s s0 t 0]
       (if (>= t ticks)
         {:sim s :drivers @drivers}
@@ -123,7 +132,7 @@
   (testing "the whole wire, end to end: :v3 stops voting, every node's LEDGER
             jails it, that becomes a validator update, the update rides on a
             proposal, and consensus reindexes the set."
-    (let [{:keys [sim drivers]} (run :v3 400)
+    (let [{:keys [sim drivers]} (run :round-robin :v3 400)
           set-of  (fn [v] (set (keys (:validator-set (sim/node-state sim v)))))
           stake-of (fn [v] (block/load-stake @(:conn (get drivers v)) params))]
 
@@ -161,9 +170,30 @@
             test above would pass for the wrong reason -- and `:pending` is
             REPLACED each block precisely so a set change is not re-announced
             forever."
-    (let [{:keys [sim drivers]} (run nil 200)]
+    (let [{:keys [sim drivers]} (run :round-robin nil 200)]
       (doseq [v validators]
         (is (empty? (:pending (get drivers v)))
             (str v " proposed a set change with nothing to change"))
         (is (= #{:v1 :v2 :v3} (set (keys (:validator-set (sim/node-state sim v)))))))
       (is (< 20 (:height (sim/node-state sim :v1))) "and it still made progress"))))
+
+(deftest only-ledger-derived-updates-enter-a-proposal
+  (let [payload {:snapshot-id :block :validator-updates [{:id :other :power 9}]}
+        removal [{:id :v3 :power 0}]]
+    (is (not (contains? (mc/value {:pending []} payload) :validator-updates)))
+    (is (= removal (:validator-updates (mc/value {:pending removal} payload))))))
+
+(deftest tendermint-activates-the-ledgers-removal-and-continues
+  (let [{:keys [sim drivers]} (run :tendermint :v3 350)]
+    (doseq [peer [:v1 :v2]]
+      (let [decisions (sim/committed sim peer)
+            changes (filter (comp seq :validator-updates) decisions)
+            st (sim/node-state sim peer)
+            ledger-set (stake/active-set (block/load-stake @(get-in drivers [peer :conn]) params))]
+        (is (= #{:v1 :v2} (set (keys ledger-set))))
+        (is (= ledger-set (:powers st)))
+        (is (= [[{:id :v3 :power 0}]] (mapv :validator-updates changes)))
+        (is (every? tm/valid-content-id? decisions))
+        (is (< (.indexOf decisions (first changes)) (dec (count decisions)))
+            "the remaining validators decide again after activating the update")))
+    (is (sim/agreement? sim))))

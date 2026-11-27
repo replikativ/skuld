@@ -8,7 +8,26 @@
   consensus ledger whose socket path rots."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :refer [<!! timeout]]
-            [skuld.ledger.cluster :as cluster]))
+            [skuld.ledger.cluster :as cluster]
+            [skuld.ledger.datahike :as ledger]
+            [urd.consensus.algorithms.tendermint :as tm]
+            [urd.consensus.validator :as validator]))
+
+(deftest socket-proposal-binds-the-fact-and-enforces-the-demo-schema
+  (let [seal #(assoc % :id (tm/content-id %))
+        proposal (seal {:tx-data [{:name "tx-1" :seq 1}]})]
+    (is (cluster/valid-proposal? proposal))
+    (is (false? (cluster/valid-proposal? (assoc proposal :tx-data [{:name "tx-2" :seq 2}]))))
+    (is (false? (cluster/valid-proposal? (seal (assoc proposal :validator-updates [])))))
+    (is (false? (cluster/valid-proposal? (seal {:tx-data [{:name "other" :seq 1}]}))))))
+
+(defn- await-height [ledgers ids height]
+  (let [deadline (+ (System/nanoTime) 30000000000)]
+    (loop []
+      (cond
+        (every? #(>= (count (ledger/marks (get @ledgers %))) height) ids) true
+        (> (System/nanoTime) deadline) false
+        :else (do (<!! (timeout 50)) (recur))))))
 
 (deftest ^:integration four-databases-stay-identical-under-consensus-over-sockets
   (testing "the end the rest of this was built for, in the configuration that
@@ -31,7 +50,27 @@
     (let [dir (str "/tmp/urd-cluster-test-" (random-uuid))
           c (cluster/start! {:n 4 :dir dir :base-port 47800})]
       (try
-        (<!! (timeout 12000))
+        (let [ids (:ids c)
+              peer (last ids)
+              live (vec (butlast ids))
+              height #(count (ledger/marks (get @(:ledgers c) %)))]
+          (is (await-height (:ledgers c) ids 21))
+          (let [before (height peer)]
+            (cluster/crash! c peer)
+            (is (await-height (:ledgers c) live (+ before 5))
+                "the remaining quorum advances with one validator offline")
+            (let [target (+ 2 (apply min (map height live)))
+                  restarted (cluster/restart! c peer)]
+              (is (await-height (:ledgers c) ids target)
+                  "the reopened validator applies the missing suffix and a fresh decision")
+              (let [st (validator/get-state restarted)
+                    h (dec before)
+                    cert (get (:certificates st) h)
+                    vid (get-in st [:decisions h :id])]
+                (is (some? cert) "the pre-restart commit certificate survives")
+                (is (tm/valid-certificate? st cert h vid))
+                (is (every? #(contains? (ledger/marks %) vid) (vals @(:ledgers c)))
+                    "each database recorded the vertex covered by the certificate")))))
         (let [snaps (cluster/snapshot @(:ledgers c))
               seqs (vals snaps)
               common (apply min (map count seqs))]

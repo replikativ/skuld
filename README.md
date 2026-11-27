@@ -140,6 +140,30 @@ Both are tagged `^:integration` because they bind ports and assert progress
 against a wall clock, but `clj -M:test` does **not** exclude them. A consensus
 ledger whose socket path is optional in CI is one whose socket path rots.
 
+## Tendermint integration
+
+The four-validator socket demo uses a fixed committee. Each validator signs
+Tendermint votes as well as network envelopes, verifies the content ID and
+schema of every proposed demo transaction, and stores consensus history in a
+Konserve WAL beside its Datahike database. Datahike's committed vertex marks
+supply the delivery cursor on restart. The socket test takes a client offline,
+lets the other three commit new transactions, and reopens both stores. It checks
+the recovered commit certificate and compares the transaction order across all
+four databases.
+
+Run `clojure -M:test -n skuld.ledger.cluster-test` with sibling Urd and Netz
+checkouts. The restart certificate assertion requires Urd's durable Tendermint
+certificate history (hardening commit `2a8c505` or a descendant). The demo
+keeps validator keys and the roster in the running harness. Restarting the
+whole deployment requires durable identity provisioning. Its one-fact schema
+is for the demo; signed ledger admission, fees and staking are exercised in
+separate Skuld tests. The Tendermint set-change simulation applies blocks to
+independent Skuld databases, derives a jailed validator’s removal from stake,
+then checks that the remaining validators activate the new powers and continue
+committing. Compute each proposal’s content ID after attaching these updates.
+A production validator also needs to check the proposed changes against the
+ledger state for that height before voting.
+
 ## Known incomplete
 
 Not "untested" — *not built yet*, and the chain would behave wrongly if used:

@@ -37,6 +37,8 @@
             [superv.async :refer [S <?? go-try- <?-]]
             [datahike.api :as d]
             [urd.consensus.auth :as auth]
+            [urd.consensus.attest :as attest]
+            [urd.consensus.store :as store]
             [urd.consensus.algorithms.tendermint :as tm]
             [urd.consensus.validator :as validator]
             [skuld.ledger.cost :as cost]
@@ -84,6 +86,19 @@
                                           (update :datoms + (:datoms priced)))))))
              ((:on-finalize base) vertices)))))
 
+(defn valid-proposal?
+  "The socket demo accepts one numbered fact per proposal, under a content ID."
+  [{:keys [tx-data] :as proposal}]
+  (and (tm/valid-content-id? proposal)
+       (= #{:id :tx-data} (set (keys proposal)))
+       (vector? tx-data)
+       (= 1 (count tx-data))
+       (let [fact (first tx-data)]
+         (and (map? fact)
+              (= #{:seq :name} (set (keys fact)))
+              (pos-int? (:seq fact))
+              (= (:name fact) (str "tx-" (:seq fact)))))))
+
 (defn start!
   "Bring up `n` validators over kabel, each on its own datahike database.
 
@@ -116,11 +131,12 @@
                   :validators (vec ids)
                   :network-type :kabel
                   :node (tm/make)
+                  :valid-fn valid-proposal?
                   :on-propose (fn []
-                                (let [i (swap! counter inc)]
-                                  {:id [:tx i]
-                                   :tx-data [{:name (str "tx-" i)
-                                              :seq i}]}))}
+                                (let [i (swap! counter inc)
+                                      payload {:tx-data [{:name (str "tx-" i) :seq i}]}]
+                                  (assoc payload :id (tm/content-id payload))))}
+                 (attest/attestations (get auths id))
                  (metering-handlers (get ledgers id) costs)
                  ;; Only when asked. An explicit nil is NOT the same as absent
                  ;; here: `arm-gossip` skips on nil, so passing the key
@@ -141,16 +157,14 @@
        :ledgers (atom ledgers) :cfgs cfgs :costs costs :ids ids
        :config-for config-for})))
 
-(defn crash!
-  "Stop `id` the way a process death would: the validator goes, and so does the
-  ledger's connection.
+(defn- stop-node! [v]
+  (<?? S (validator/stop-validator! v))
+  (<?? S (store/close-store! (:store (:config v)))))
 
-  Its consensus state goes with it. The cluster passes no `:store`, so the
-  runtime holds its durable records in memory -- which makes this the sharp
-  version of the scenario: the node comes back with NO consensus memory and a
-  FULL database, and has to reconcile the two."
+(defn crash!
+  "Stop one validator and close its local consensus store and database."
   [{:keys [validators ledgers]} id]
-  (<!! (validator/stop-validator! (get @validators id)))
+  (stop-node! (get @validators id))
   (ledger/close (get @ledgers id))
   (swap! validators dissoc id)
   ;; Out of the map as well as closed. A closed ledger left in place is a
@@ -160,25 +174,20 @@
   true)
 
 (defn restart!
-  "Bring `id` back: re-open its database from disk, start a fresh validator.
-
-  `ledger/open` recovers `marks` and `:base` by walking the branch history, so
-  the returning node knows which vertices its database already holds. It then
-  re-joins consensus from height 0, learns the prefix from its peers, and is
-  handed vertices it has already applied -- which must be skipped rather than
-  applied twice. That is the property this exists to exercise."
-  [{:keys [validators ledgers cfgs config-for]} id]
+  "Reopen the same database and consensus WAL with this validator’s original
+  identity. The Datahike cursor tells Tendermint which decisions to deliver."
+  [{:keys [validators ledgers cfgs config-for ids costs]} id]
   (let [l (ledger/open (get cfgs id) {})
-        server? (= id (first (keys cfgs)))
+        server? (= id (first ids))
         v (<?? S (validator/start-validator!
                   (merge (config-for id server?)
-                         (metering-handlers l (atom {:n 0 :total 0 :datoms 0})))))]
+                         (metering-handlers l costs))))]
     (swap! ledgers assoc id l)
     (swap! validators assoc id v)
     v))
 
 (defn stop! [{:keys [validators ledgers cfgs]}]
-  (doseq [[_ v] @validators] (<!! (validator/stop-validator! v)))
+  (doseq [[_ v] @validators] (stop-node! v))
   (doseq [[_ l] @ledgers] (try (ledger/close l) (catch Exception _ nil)))
   (doseq [[_ c] cfgs] (try (d/delete-database c) (catch Exception _ nil))))
 
