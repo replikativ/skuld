@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# An offline drill over disposable stores. Each invocation starts a fresh JVM.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+clojure -M bin/tendermint-restore.clj seed "$dir"
+clojure -M bin/tendermint-restore.clj advance "$dir"
+# The operator pins the manifest on a trusted channel before copying the image.
+pin=$(sha256sum "$dir/boundary.edn")
+cp -a "$dir/db-a" "$dir/staged"
+echo "$pin" | sha256sum --check --status
+clojure -M bin/tendermint-restore.clj restore "$dir"

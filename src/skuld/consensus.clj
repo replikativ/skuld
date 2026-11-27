@@ -57,7 +57,10 @@
   transaction in it at all. `skuld.set-change-test` drives that path end to end
   through a simulated cluster, because it is the one trigger that needs no
   sender."
-  (:require [skuld.block :as block]))
+  (:require [skuld.block :as block]
+            [skuld.ledger.stake :as stake]
+            [urd.consensus.node :as node]
+            [urd.consensus.algorithms.tendermint :as tm]))
 
 (defn driver
   "A node's ledger-side state: its connection, its policy, and the updates its
@@ -67,7 +70,12 @@
   previous set to diff against, and `stake/commit-set` adopts the genesis set
   as the baseline precisely so that the first block emits nothing."
   [conn policy]
-  {:conn conn :policy policy :pending []})
+  (let [{:keys [height last-validator-updates]}
+        (block/load-stake @conn (:stake-params policy stake/default-params))]
+    (when (and (pos? height) (nil? last-validator-updates))
+      (throw (ex-info "Restore height-matched validator updates before reopening this ledger"
+                      {:height height})))
+    {:conn conn :policy policy :height height :pending (vec last-validator-updates)}))
 
 (defn apply!
   "Apply `block` and carry forward whatever validator updates it produced.
@@ -82,8 +90,9 @@
   an empty vector, and appending would re-announce a set change every block
   until something else happened."
   [{:keys [conn policy] :as d} block]
-  (let [{:keys [updates] :as result} (block/apply-block conn policy block)]
-    [(assoc d :pending (vec updates)) result]))
+  (let [result (block/apply-block conn policy block)]
+    [(assoc d :height (:height block) :pending (get-in result [:stake :last-validator-updates]))
+     result]))
 
 (defn value
   "The value to propose: `payload` plus any pending validator updates.
@@ -98,6 +107,23 @@
   [{:keys [pending]} payload]
   (cond-> (dissoc payload :validator-updates)
     (seq pending) (assoc :validator-updates pending)))
+
+(defn tendermint-options
+  "Build a validator's proposal checks. local-driver reads the driver for this
+  validator. application-valid? checks the application's block payload."
+  [local-driver application-valid?]
+  (when-not (:height-aware-validation? (node/capabilities (tm/make)))
+    (throw (ex-info "Skuld stake validation requires height-aware Urd Tendermint" {})))
+  {:valid-fn (every-pred tm/valid-content-id? application-valid?)
+   :valid-at-height?
+   (fn [h proposal]
+     (let [{:keys [height pending]} (local-driver)
+           claimed (:validator-updates proposal)]
+       (and (= h height)
+            (if (seq pending)
+              (and (vector? claimed) (= (count claimed) (count pending))
+                   (= (set claimed) (set pending)))
+              (not (contains? proposal :validator-updates))))))})
 
 (defn value-fn
   "A `:value-fn` for `urd.consensus.sim`, over an atom of `{peer-id driver}`.

@@ -99,6 +99,34 @@
   [db]
   (into #{} (map second) (d/q [:find '?tx '?vid :where ['?tx vertex-attr '?vid]] db)))
 
+(defn- linear-recovery [dbs]
+  ;; On an ordinary branch a vertex mark is metadata on the very transaction
+  ;; that introduced it. Its entity id and assertion transaction id coincide.
+  ;; Find the first saved commit covering each transaction in one ordered pass.
+  (when (and (seq dbs)
+             (get-in (peek dbs) [:config :keep-history?])
+             (every? (fn [[parent child]]
+                       (and (= #{(d/commit-id parent)} (set (v/parent-commit-ids child)))
+                            (< (:max-tx parent) (:max-tx child))))
+                     (partition 2 1 dbs)))
+    (let [head-marks (d/datoms (d/history (peek dbs)) :aevt vertex-attr)]
+      ;; A retracted or non-metadata marker needs the historical fallback,
+      ;; including when the same value was later applied again.
+      (when (every? #(and (:added %) (= (:e %) (:tx %))) head-marks)
+        (loop [[db & more] dbs, marks {}, base nil, remaining (seq head-marks)]
+          (if db
+            (let [cid (d/commit-id db)
+                  ;; :aevt lists markers in transaction-entity order.
+                  [arrived later] (split-with #(<= (:e %) (:max-tx db)) remaining)]
+              (recur more
+                     (reduce (fn [m datom]
+                               (let [vid (:v datom)]
+                                 (if (contains? m vid) m (assoc m vid cid))))
+                             marks arrived)
+                     (if (and (empty? marks) (empty? arrived)) cid base)
+                     (seq later)))
+            (when (empty? remaining) {:marks marks :base base})))))))
+
 (defn- recover
   "Rebuild `{:marks vertex-id -> commit-id, :base commit-id}` from the database.
 
@@ -137,33 +165,23 @@
   one. On a first boot that is the current commit, which is what the old code
   returned -- correct in the one case it was ever tested in."
   [conn]
-  (let [dbs (reverse (<?? S (v/branch-history conn)))
-        ;; What the database ACTUALLY holds right now.
-        ;;
-        ;; `force-branch!` keeps the old head as a parent, on purpose, so a
-        ;; reorg stays auditable -- and `branch-history` therefore still walks
-        ;; commits whose vertices were discarded. Deriving a mark from every
-        ;; commit in that walk made a reopened ledger claim vertices it does
-        ;; not have, and `on-finalize` SKIPS a vertex it believes is applied.
-        ;; So the ledger silently declined to re-apply exactly the vertices a
-        ;; reorg had dropped: no transaction, no error, and only after a
-        ;; restart, because `on-revert` dissocs them correctly in memory.
-        ;;
-        ;; The walk still supplies the commit ids -- `on-revert` needs one to
-        ;; force-branch to -- but only for vertices that survived.
-        live (applied-vertices @conn)]
-    (-> (reduce (fn [acc db]
-                  (let [cid (d/commit-id db)
-                        ids (applied-vertices db)]
-                    (-> acc
-                        (cond-> (empty? ids) (assoc :base cid))
-                        (update :marks
-                                (fn [m] (reduce (fn [m vid]
-                                                  (if (contains? m vid) m (assoc m vid cid)))
-                                                m ids))))))
-                {:marks {} :base nil}
-                dbs)
-        (update :marks #(select-keys % live)))))
+  (let [dbs (vec (reverse (<?? S (v/branch-history conn))))]
+    (or (linear-recovery dbs)
+        ;; Branch rewinds retain abandoned parents. Recover their first-seen
+        ;; commits in historical order, then keep only current vertex marks.
+        (let [live (applied-vertices @conn)]
+          (-> (reduce (fn [acc db]
+                        (let [cid (d/commit-id db)
+                              ids (applied-vertices db)]
+                          (-> acc
+                              (cond-> (empty? ids) (assoc :base cid))
+                              (update :marks
+                                      (fn [m] (reduce (fn [m vid]
+                                                        (if (contains? m vid) m (assoc m vid cid)))
+                                                      m ids))))))
+                      {:marks {} :base nil}
+                      dbs)
+              (update :marks #(select-keys % live)))))))
 
 (defn open
   "Open a ledger on an existing datahike config.

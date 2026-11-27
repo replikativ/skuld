@@ -89,8 +89,9 @@
   (let [drivers (atom (into {} (map (fn [v] [v (mc/driver (conn!) {:chain :urd-net
                                                                    :stake-params params})]))
                             validators))
+        refused-proposals (atom [])
         applied (atom (zipmap validators (repeat 0)))
-        tendermint? (= algorithm :tendermint)
+        tendermint? (not= algorithm :round-robin)
         nodes (zipmap validators (repeatedly #(if tendermint?
                                                 (tm/make)
                                                 (rr/create (zipmap validators (repeat nil))))))
@@ -102,17 +103,27 @@
                                        {:snapshot-id (str "b-" (:tick sim) "-" (name peer))}))
         s0 (sim/make
             {:seed 7 :nodes nodes
-             :node-config (into {} (map (fn [v] [v (merge opts {:peer-id v
-                                                                :validators validators})]))
+             :node-config (into {} (map (fn [v] [v (merge opts
+                                                          (when tendermint?
+                                                            (mc/tendermint-options #(get @drivers v)
+                                                                                   (comp string? :snapshot-id)))
+                                                          {:peer-id v :validators validators})]))
                                 validators)
              :config {:value-fn (if tendermint?
                                   (fn [sim peer ctx]
-                                    (let [v (proposal sim peer ctx)]
-                                      (assoc v :id (tm/content-id v))))
+                                    (let [v (cond-> (proposal sim peer ctx)
+                                              (and (= algorithm :bad-first-round)
+                                                   (zero? (:height ctx)) (zero? (:round ctx)))
+                                              (assoc :validator-updates [{:id :v1 :power 1}]))]
+                                      (let [sealed (assoc v :id (tm/content-id v))]
+                                        (when (and (= algorithm :bad-first-round)
+                                                   (= [{:id :v1 :power 1}] (:validator-updates sealed)))
+                                          (swap! refused-proposals conj sealed))
+                                        sealed)))
                                   proposal)}})]
     (loop [s s0 t 0]
       (if (>= t ticks)
-        {:sim s :drivers @drivers}
+        {:sim s :drivers @drivers :refused-proposals @refused-proposals}
         (let [s' (sim/advance s)]
           (doseq [v validators]
             (let [committed (sim/committed s' v)
@@ -197,3 +208,45 @@
         (is (< (.indexOf decisions (first changes)) (dec (count decisions)))
             "the remaining validators decide again after activating the update")))
     (is (sim/agreement? sim))))
+
+(deftest tendermint-retries-after-a-content-bound-unauthorized-update
+  (let [{:keys [sim drivers refused-proposals]} (run :bad-first-round nil 160)]
+    (is (seq refused-proposals))
+    (is (every? tm/valid-content-id? refused-proposals))
+    (doseq [v validators]
+      (let [decisions (sim/committed sim v)]
+        (is (seq decisions))
+        (is (every? #(not (contains? % :validator-updates)) decisions))
+        (is (= (set validators) (set (:validators (sim/node-state sim v)))))
+        (let [{:keys [conn policy height pending]} (drivers v)]
+          (is (= {:height height :pending pending}
+                 (select-keys (mc/driver conn policy) [:height :pending]))))))))
+
+(deftest reopening-the-driver-preserves-an-unapplied-membership-change
+  (let [conn (conn!)
+        policy {:chain :urd-net :stake-params params}]
+    (try
+      (let [advance (fn [driver h]
+                      (first (mc/apply! driver {:height h :time (* h 1000)
+                                                :commit (commit-for :v3) :txs []})))
+            changed (first (filter (comp seq :pending)
+                                   (reductions advance (mc/driver conn policy) (range 1 20))))
+            restored (mc/driver conn policy)
+            h (:height restored)
+            accept? (:valid-at-height? (mc/tendermint-options (constantly restored)
+                                                              (constantly true)))
+            v (mc/value restored {:snapshot-id :block})]
+        (is (= [{:id :v3 :power 0}] (:pending changed) (:pending restored)))
+        (is (accept? h v))
+        (is (false? (accept? (dec h) v)))
+        (is (false? (accept? h (dissoc v :validator-updates)))))
+      (finally (d/release conn)))))
+
+(deftest legacy-ledger-without-an-update-boundary-refuses-to-vote
+  (let [conn (conn!)]
+    (try
+      (let [st (assoc (block/load-stake @conn params) :height 10)]
+        (d/transact conn (block/save-stake-tx-data @conn st 0))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"height-matched"
+                              (mc/driver conn {:stake-params params}))))
+      (finally (d/release conn)))))

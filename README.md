@@ -161,8 +161,35 @@ separate Skuld tests. The Tendermint set-change simulation applies blocks to
 independent Skuld databases, derives a jailed validator’s removal from stake,
 then checks that the remaining validators activate the new powers and continue
 committing. Compute each proposal’s content ID after attaching these updates.
-A production validator also needs to check the proposed changes against the
-ledger state for that height before voting.
+For a stake-backed validator, install `skuld.consensus/tendermint-options`
+with a getter for the local driver and the application's payload validator.
+This requires Urd's `:valid-at-height?` callback. The validator compares the
+updates with its own applied ledger at the consensus height, including during
+catch-up. The stake projection stores the expected updates in the same
+transaction as the block's final stake state, so reopening the driver preserves
+an outstanding change. All validators must upgrade together because this adds
+data to the application state. A non-genesis legacy stake database without a
+recorded update boundary requires replay from verified history before voting.
+
+Run `bin/check-tendermint-restore` to exercise offline state transfer. It
+starts three fresh JVMs and uses temporary file stores and per-validator
+Ed25519 identities. The returning peer stops at cursor 3. The surviving
+quorum changes voting power and reaches cursor 12 with a three-height
+decision window. After the donor stops, stage its database image and compare
+the application digest and cursor with an independently trusted consensus
+boundary (committee, powers, priorities, and last decided height). Retain
+the returning peer's signing state and replay registers in its own WAL. The
+drill checks stale/mismatched pairs before activating the staged copy, then
+checks agreement and a fresh certificate through cursor 15. The copied
+Datahike image retains its store ID; the donor stays offline in the final
+phase. The drill pins its manifest in a trusted temporary directory. Production
+distribution needs an authenticated manifest and an atomic, restartable
+switch of the application and consensus stores.
+
+Reopening a linear Datahike history scans its ordered vertex metadata and
+commit boundaries. Histories with merges, rewinds or nonstandard metadata
+use the historical recovery path. This bounds repeated enumeration on the
+normal path; the database still opens its historical commit objects.
 
 ## Known incomplete
 

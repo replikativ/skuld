@@ -572,3 +572,16 @@
               "and it must APPLY a re-decided vertex rather than skipping it as
                already-seen -- skipping loses the transaction with no error")
           (finally (ledger/close l2)))))))
+
+(deftest reopening-linear-history-preserves-every-revert-target
+  (let [l (open!)
+        base @(:base l)
+        expected (try
+                   (ledger/on-finalize l (mapv #(vtx % {:name (str %)}) (range 48)))
+                   (ledger/marks l)
+                   (finally (ledger/close l)))
+        reopened (open!)]
+    (try
+      (is (= base @(:base reopened)))
+      (is (= expected (ledger/marks reopened)))
+      (finally (ledger/close reopened)))))

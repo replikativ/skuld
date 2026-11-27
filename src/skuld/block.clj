@@ -228,7 +228,7 @@
           :urd.stake.unbonding/entries (pr-str entries)})))
 
 (defn- globals-of [st]
-  (select-keys st [:height :time :community :pending-issuance :last-set]))
+  (select-keys st [:height :time :community :pending-issuance :last-set :last-validator-updates]))
 
 (defn- existing-ids
   "The ids currently stored under `attr`."
@@ -499,7 +499,8 @@
                   boundary? (stake/consensus-updates st3)
                   (seq left-by-jailing) left-by-jailing
                   :else [])
-        st4 (if (seq updates) (stake/commit-set st3) st3)]
+        st4 (assoc (if (seq updates) (stake/commit-set st3) st3)
+                   :last-validator-updates (vec (sort-by (comp pr-str :id) updates)))]
 
     (d/transact conn (save-stake-tx-data @conn st4 through))
 
