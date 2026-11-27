@@ -101,23 +101,15 @@ Each corresponds to a bug this codebase actually shipped and fixed.
 
 ## Setting up
 
-skuld needs **two sibling checkouts**, both of unreleased libraries:
+Add Skuld to your `deps.edn` dependencies.
 
-```
-.../urd     git clone git@github.com:replikativ/urd.git
-.../netz    git clone git@github.com:replikativ/netz.git
-.../skuld   this repository
+```clojure
+org.replikativ/skuld {:mvn/version "0.1.14"}
 ```
 
-Everything else — datahike, kontor, datalog-parser, kabel — comes from
-Clojars. Verified, not assumed: the whole suite passes against released
-versions, including the three-JVM determinism test, whose subprocess reads
-`deps.edn` rather than any override.
-
-Identity comes from **netz**, not kabel. It lived in kabel once, only ever on
-an unmerged branch, so anyone who cloned kabel and got `main` could not build
-this at all. `netz.identity` is self-contained — geheimnis, not kabel — and
-skuld names no kabel dependency of its own.
+The ledger uses Urd for consensus, Netz for identity and Datahike for storage.
+All three resolve from Clojars. The optional gas prototype uses a separate
+Datahike checkout as described in `deps.edn`.
 
 ## Running the tests
 
@@ -125,7 +117,7 @@ skuld names no kabel dependency of its own.
 clj -M:test
 ```
 
-170 tests, and two of them are a real network rather than a simulation:
+The suite exercises two integration scenarios:
 
 - **four validators over websockets** — each with its own file-backed datahike
   database, speaking Tendermint through kabel with real Ed25519 identities and
@@ -151,10 +143,8 @@ lets the other three commit new transactions, and reopens both stores. It checks
 the recovered commit certificate and compares the transaction order across all
 four databases.
 
-Run `clojure -M:test -n skuld.ledger.cluster-test` with sibling Urd and Netz
-checkouts. The restart certificate assertion requires Urd's durable Tendermint
-certificate history (hardening commit `2a8c505` or a descendant). The demo
-keeps validator keys and the roster in the running harness. Restarting the
+Run `clojure -M:test -n skuld.ledger.cluster-test` to exercise the cluster.
+The demo keeps validator keys and the roster in the running harness. Restarting the
 whole deployment requires durable identity provisioning. Its one-fact schema
 is for the demo; signed ledger admission, fees and staking are exercised in
 separate Skuld tests. The Tendermint set-change simulation applies blocks to
@@ -222,8 +212,3 @@ doc/interop/          a client in Python, sharing no code with skuld
 ## License
 
 Copyright © 2026 Christian Weilbach. Distributed under the MIT License.
-
-skuld's dependencies keep their own licences — urd, datahike, konserve and
-kabel are EPL. EPL is file-level copyleft, so it attaches to those files rather
-than to work that merely depends on them, which is why an MIT project can use
-them. Nothing here is legal advice.

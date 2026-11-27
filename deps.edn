@@ -2,51 +2,9 @@
 
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
 
-        ;; The consensus library. skuld is one consumer of it: urd decides the
-        ;; order, skuld decides what the order MEANS.
-        ;;
-        ;; A local root while urd is unreleased. The dependency is one-way and
-        ;; must stay that way -- urd knows nothing about accounts, fees or
-        ;; stake, and the moment it does, the consensus library has a ledger in
-        ;; it.
-        ;;
-        ;; A sibling checkout of https://github.com/replikativ/urd, so the
-        ;; expected layout is:
-        ;;
-        ;;     .../urd      git clone git@github.com:replikativ/urd.git
-        ;;     .../skuld    this repository
-        ;;
-        ;; A local root rather than a released coordinate while both move
-        ;; together. Note the three-JVM determinism test spawns a plain
-        ;; `clojure -M` subprocess, so a `-Sdeps` override does NOT reach it --
-        ;; that test is only meaningful when this coordinate is right.
-        io.replikativ/urd {:local/root "../urd"}
-
-        ;; The database. skuld's state IS a datahike database: transactions are
-        ;; datoms, guards are Datalog, and the app-hash covers what is stored.
-        ;;
-        ;; A RELEASED coordinate. This was `:local/root "../datahike"` because
-        ;; `datahike.versioning` was unreleased; 0.8 ships it, and the whole
-        ;; suite passes against 0.8.1784 -- including the three-JVM determinism
-        ;; test, whose subprocess reads THIS file rather than any `-Sdeps`
-        ;; override, and the four-validator socket cluster.
-        ;;
-        ;; Note the group: `org.replikativ`, not `io.replikativ`. Both exist on
-        ;; Clojars and the io line stopped at 0.7.1624.
+        org.replikativ/urd {:mvn/version "0.1.20"}
+        org.replikativ/netz {:mvn/version "0.1.104"}
         org.replikativ/datahike {:mvn/version "0.8.1784"}
-
-        ;; Self-certifying identity. An account namespace is the hash of a
-        ;; genesis record, not of a public key -- which is what lets an
-        ;; operational key rotate without the identity moving.
-        ;;
-        ;; `netz`, not `kabel`. The identity module moved there when the p2p
-        ;; overlay was factored out, and in kabel it only ever lived on an
-        ;; unmerged branch -- so anyone who cloned kabel and got `main` could
-        ;; not build this project at all. `netz.identity` is self-contained
-        ;; (geheimnis, not kabel) and its API is identical: `generate-identity`,
-        ;; `peer-id`, `peer-id-bytes`, `genesis-authorises?`.
-        io.replikativ/netz {:local/root "../netz"}
-
 
         ;; Invariants: the Datalog guard machinery skuld's contracts are
         ;; written in. Released; the local root it used to carry is not needed.
@@ -58,7 +16,12 @@
         org.replikativ/datalog-parser {:mvn/version "0.2.42"}}
 
  :aliases
- {:test {:extra-paths ["test"]
+ {:build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}
+                 io.github.borkdude/gh-release-artifact {:git/sha "b946558225a7839f6a0f644834e838e190dc2262"}
+                 slipset/deps-deploy {:mvn/version "0.2.0"}}
+          :ns-default build}
+
+  :test {:extra-paths ["test"]
          :extra-deps {io.github.cognitect-labs/test-runner
                       {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                       org.clojure/test.check {:mvn/version "1.1.1"}}
