@@ -72,16 +72,21 @@
               [{:db/id "fund" :urd.stake.intent/op :fund-account :urd.stake.intent/amount amount
                 :urd.stake.intent/recipient-genesis (crypto/bytes->base64 (wire/encode-envelope genesis))}]))
 
+(defn register-validator-with-proof
+  "Authorize public registration material produced by skuld.signer/provision!."
+  [operator chain nonce {:keys [consensus-key key-proof]} commission-num commission-den]
+  (sign-write operator chain nonce
+              [{:db/id "register" :urd.stake.intent/op :create-validator :urd.stake.intent/validator (:ns operator)
+                :urd.stake.intent/consensus-key consensus-key :urd.stake.intent/key-proof key-proof
+                :urd.stake.intent/commission-num commission-num :urd.stake.intent/commission-den commission-den}]))
+
 (defn register-validator
   "Sign a staking registration with the operator wallet and prove control of its online vote key."
   [operator chain nonce vote-keypair commission-num commission-den]
-  (let [owner (:ns operator)
-        key (crypto/bytes->base64 (:public vote-keypair))
-        proof (<!! (sign/sign (:private vote-keypair) (staking/consensus-key-bytes chain owner key)))]
-    (sign-write operator chain nonce
-                [{:db/id "register" :urd.stake.intent/op :create-validator :urd.stake.intent/validator owner
-                  :urd.stake.intent/consensus-key key :urd.stake.intent/key-proof (crypto/bytes->base64 proof)
-                  :urd.stake.intent/commission-num commission-num :urd.stake.intent/commission-den commission-den}])))
+  (let [key (crypto/bytes->base64 (:public vote-keypair))
+        proof (<!! (sign/sign (:private vote-keypair) (staking/consensus-key-bytes chain (:ns operator) key)))]
+    (register-validator-with-proof operator chain nonce {:consensus-key key :key-proof (crypto/bytes->base64 proof)}
+                                   commission-num commission-den)))
 
 (defn sign-guard
   "Sign a complete registration. Set :replaces to the confirmed digest for replacement."

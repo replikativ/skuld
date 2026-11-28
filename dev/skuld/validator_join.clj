@@ -4,8 +4,11 @@
             [datahike.api :as d]
             [skuld.block :as block]
             [skuld.client :as client]
+            [skuld.ledger.authz :as authz]
+            [skuld.signer :as signer]
             [skuld.consensus :as consensus]
             [skuld.join :as join]
+            [skuld.gateway :as gateway]
             [skuld.ledger.account :as account]
             [skuld.ledger.rational :as r]
             [skuld.ledger.stake :as stake]
@@ -18,8 +21,7 @@
             [urd.consensus.stores.konserve :as wal]
             [urd.consensus.validator :as validator]
             [urd.crypto :as crypto])
-  (:import [com.sun.net.httpserver HttpHandler HttpServer]
-           [java.net InetSocketAddress ServerSocket URI HttpURLConnection]))
+  (:import [java.net ServerSocket URI HttpURLConnection]))
 
 (def chain :skuld-join-drill)
 (def policy {:chain chain :epoch-length 3 :require-consensus-key? true})
@@ -37,7 +39,7 @@
                   (Thread/sleep 50)
                   (recur))))))
 
-(defn- replica [dir label genesis]
+(defn- replica [dir label genesis vote-wal]
   (let [cfg {:store {:backend :file :path (str dir "/db-" label) :id (random-uuid)}
              :schema-flexibility :write :keep-history? true :value-caps :default}
         _ (d/create-database cfg)
@@ -52,7 +54,7 @@
       (d/transact c (account/credit-tx-data @c id 10000000 identity)))
     (d/transact c (block/save-stake-tx-data @c (-> st stake/apply-set-changes stake/commit-set) 0))
     {:conn c :digest (atom nil) :driver (atom (consensus/driver c policy))
-     :wal (wal/connect-fs-store! (str dir "/wal-" label))}))
+     :wal (or vote-wal (wal/connect-fs-store! (str dir "/wal-" label)))}))
 
 (defn- valid-payload? [{:keys [height txs] :as v}]
   (and (every? #{:id :height :txs :validator-updates} (keys v))
@@ -75,30 +77,6 @@
     (when-let [cert (get-in st [:certificates h])]
       {:proposal (get-in st [:decisions h]) :certificate cert})))
 
-(defn- gateway [peers pending]
-  (let [http (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]
-    (.createContext http "/" (reify HttpHandler
-                               (handle [_ req]
-                                 (try
-                                   (let [path (.getPath (.getRequestURI req))
-                                         method (.getRequestMethod req)
-                                         height (second (re-matches #"/history/([0-9]{1,9})" path))]
-                                     (cond
-                                       (and (= "POST" method) (= "/transactions" path))
-                                       (let [frame (wire/read-frame (.getRequestBody req) wire/max-envelope-bytes)]
-                                         (swap! pending conj (crypto/bytes->base64 frame))
-                                         (.sendResponseHeaders req 202 -1))
-                                       (and (= "GET" method) height)
-                                       (if-let [record (certified (first @peers) (Long/parseLong height))]
-                                         (let [body (wire/encode-envelope record)]
-                                           (.sendResponseHeaders req 200 (alength body))
-                                           (.write (.getResponseBody req) body))
-                                         (.sendResponseHeaders req 404 -1))
-                                       :else (.sendResponseHeaders req 404 -1)))
-                                   (finally (.close req))))))
-    (.start http)
-    http))
-
 (defn- submit! [base env]
   (let [^HttpURLConnection conn (.openConnection (.toURL (URI. (str base "/transactions"))))]
     (try
@@ -116,10 +94,20 @@
         port (with-open [s (ServerSocket. 0)] (.getLocalPort s))
         batches (atom {0 []})
         peers (atom []) replicas (atom [])
-        pending (atom []) http (gateway peers pending)
+        gateway-dir (str dir "/gateway")
+        inbox (gateway/open! gateway-dir chain)
+        joining-signer (atom nil)
+        http (gateway/serve! inbox "127.0.0.1" 0 #(let [db (block/finalized-db @(-> @replicas first :conn))
+                                                   acct (account/account db (:sender %))]
+                                               (and (authz/authorised? (:genesis acct) (:public-key %) (:sender %))
+                                                    (<!! (authz/verified-author? %)))))
         url (str "http://127.0.0.1:" (.getPort (.getAddress http)))
+        next-verifier (atom nil)
         open! (fn [i]
-                (let [r (replica dir i genesis)] (swap! replicas conj r) r))
+                (let [r (replica dir i genesis (when (= i "new") (:wal @joining-signer)))]
+                  (when (empty? @replicas)
+                    (reset! next-verifier (gateway/committee-verifier @(:driver r) powers)))
+                  (swap! replicas conj r) r))
         start! (fn [r opts server?]
                  (let [v (<?? S (validator/start-validator!
                                  (merge opts
@@ -132,21 +120,35 @@
                                         (if server? {:port port} {:connect-to (str "ws://localhost:" port)}))))]
                    (swap! peers conj v) v))
         batch! (fn [h envs] (doseq [env envs] (submit! url env))
-                  (swap! batches assoc h (first (reset-vals! pending []))))
+                  (swap! batches assoc h (gateway/batch inbox)))
         wait-height (fn [h] (wait-for #(every? (fn [r] (>= (:height @(:driver r)) h)) @replicas)
-                                      (str "Timed out at ledger cursor " h)))]
+                                      (str "Timed out at ledger cursor " h))
+                      (let [peer (first @peers)
+                            record (wait-for #(certified peer (dec h)) "Missing local certificate")
+                            verifier @next-verifier
+                            next-powers (reduce (fn [m {:keys [id power]}]
+                                                  (if (zero? power) (dissoc m id) (assoc m id power)))
+                                                (:powers verifier) (get-in record [:proposal :validator-updates]))]
+                        (gateway/publish! inbox verifier record)
+                        (reset! next-verifier (gateway/committee-verifier @(-> @replicas first :driver)
+                                                                         next-powers))))]
     (try
       (doseq [[i id] (map-indexed vector incumbents)]
         (let [r (open! i)] (start! r (options r powers id) (zero? i))))
       (wait-height 1)
       ;; This identity did not exist when the incumbents started.
-      (let [{:keys [wallet vote] :as candidate} (operator)
+      (let [wallet (client/signer (client/new-identity))
             id (:ns wallet)
+            signer-dir (str dir "/candidate")
+            declaration (signer/provision! signer-dir chain id)
+            vote (signer/open! signer-dir chain id)
+            _ (reset! joining-signer vote)
+            candidate {:wallet wallet :vote vote}
             sponsor (:wallet (first incumbents))]
         (batch! 1 [(client/fund-account sponsor chain 1 (:genesis wallet) 6000000)])
         (wait-height 2)
         (check (= 6000000 (:balance (client/account-state @(-> @replicas first :conn) id))) "Funding failed")
-        (batch! 2 [(client/register-validator wallet chain 1 vote 0 1)
+        (batch! 2 [(client/register-validator-with-proof wallet chain 1 declaration 0 1)
                    (client/sign-write wallet chain 2 [{:db/id "stake" :urd.stake.intent/op :delegate
                                                       :urd.stake.intent/validator id :urd.stake.intent/amount 3000000}])])
         (wait-height 3)
@@ -169,6 +171,8 @@
                                 false
                                 (catch clojure.lang.ExceptionInfo _ true))]
                 (check (and rejected? (zero? (:height @(:driver r)))) "Accepted corrupt history or checkpoint"))))
+          (check (= {:cursor 4 :digest @(-> @replicas first :digest)} (gateway/checkpoint inbox))
+                 "Published checkpoint disagrees with independent following replica")
           (join/bootstrap! (:driver r) (:wal r) opts
                            {:cursor 4 :digest @(-> @replicas first :digest)} history #(apply-value! r %))
           (check (= 3 (get (:announced-powers @(:driver r)) id)) "Joining replica failed to reconstruct stake")
@@ -185,7 +189,10 @@
       (finally
         (.stop http 0)
         (doseq [v (reverse @peers)] (<?? S (validator/stop-validator! v)))
-        (doseq [{:keys [wal conn]} @replicas] (<!! (store/close-store! wal)) (d/release conn))))))
+        (doseq [{:keys [wal conn]} @replicas]
+          (when-not (identical? wal (:wal @joining-signer)) (<!! (store/close-store! wal)))
+          (d/release conn))
+        (when-let [signer @joining-signer] (.close signer))))))
 
 (defn -main [dir]
   (try (exercise! dir) (shutdown-agents) (System/exit 0)
