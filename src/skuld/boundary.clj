@@ -47,6 +47,26 @@
             [skuld.guard :as guard]
             [skuld.invariant :as inv]))
 
+(def ^:private max-input-nodes 65536)
+(def ^:private max-input-depth 64)
+
+(defn- input-fits? [tx-data]
+  (let [remaining (volatile! max-input-nodes)]
+    (letfn [(visit [form depth]
+              (and (<= depth max-input-depth)
+                   (pos? @remaining)
+                   (do
+                     (vswap! remaining dec)
+                     (cond
+                       (map? form)
+                       (reduce-kv (fn [_ k v]
+                                    (if (and (visit k (inc depth)) (visit v (inc depth)))
+                                      true (reduced false)))
+                                  true form)
+                       (coll? form) (every? #(visit % (inc depth)) form)
+                       :else true))))]
+      (visit tx-data 0))))
+
 (defn admit
   "Decide, price, and produce the transaction to apply.
 
@@ -67,6 +87,9 @@
       (and (contains? envelope :fuel)
            (not (and (nat-int? (:fuel envelope)) (<= (:fuel envelope) guard/max-fuel))))
       {:ok? false :reason :invalid-fuel :fee 0 :apply []}
+
+      (not (input-fits? (:tx-data envelope)))
+      {:ok? false :reason :input-limit :fee 0 :apply []}
 
       ;; The genesis is read from the ACCOUNT, not from the envelope: it is
       ;; ~320 bytes against a 32-byte key, it changes only on rotation, and

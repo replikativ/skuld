@@ -273,8 +273,8 @@
                                         :from-nonce (:nonce acct) :fee %})]
         (cond
           (:error priced)
-          {:ok? false :reason :malformed :fee base :apply (charge base)
-           :error (:error priced)}
+          {:ok? false :reason (cost/refusal-reason priced)
+           :fee base :apply (charge base) :error (:error priced)}
 
           :else
           (let [vs (own/violations {:owner eid :sender-ns sender} (:report priced))]

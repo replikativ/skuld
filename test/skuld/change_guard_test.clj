@@ -4,9 +4,11 @@
             [datahike.api :as d]
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
+            [skuld.boundary :as boundary]
             [skuld.guard :as guard]
             [skuld.ident :as ident]
             [skuld.ledger.account :as account]
+            [skuld.ledger.cost :as cost]
             [skuld.ledger.authz :as authz]
             [urd.crypto :as crypto]))
 
@@ -82,7 +84,28 @@
                  (:fee storage)))
           (doseq [conn [c replica]]
             (is (= 12 (:nonce (account/account @conn sender))))
+            (is (= #{[7]} (d/q [:find '?x :where ['?e a '?x]] @conn)))))
+        (let [before (:balance (account/account @c sender))
+              [refused] (with-redefs [cost/preparation-limit 16]
+                          (submit 6 [(tx 13 (vec (repeat 32 [:db/add eid a 7])) 32)]))]
+          (is (= :preparation-limit (:reason refused)))
+          (is (= (:base cost/default-schedule) (:fee refused)))
+          (is (empty? (:guards refused)))
+          (doseq [conn [c replica]]
+            (is (= [13 (- before (:fee refused))]
+                   ((juxt :nonce :balance) (account/account @conn sender))))
             (is (= #{[7]} (d/q [:find '?x :where ['?e a '?x]] @conn))))))
       (finally
         (d/release replica) (d/delete-database replica-cfg)
         (d/release c) (d/delete-database cfg)))))
+
+(deftest submitted-tree-limits-precede-authentication
+  (let [admit #(-> (boundary/admit (atom nil) {:chain :test}
+                                   {:chain :test :tx-data %}) :reason)
+        nested #(nth (iterate vector 1) %)]
+    (with-redefs [account/account (constantly nil)]
+      (is (= :unknown-sender (admit (vec (repeat 65535 1)))))
+      (is (= :input-limit (admit (vec (repeat 65536 1)))))
+      (is (= :unknown-sender (admit (nested 64))))
+      (is (= :input-limit (admit (nested 65))))
+      (is (= :input-limit (admit [(zipmap (range 32768) (repeat 1))]))))))

@@ -55,10 +55,12 @@
   could be retried for free after being refused for cost is a free retry loop,
   which is the thing a budget exists to prevent.
 
-  Note the asymmetry that makes this sound: pricing a transaction is cheap
-  (`d/with` on an immutable value, discarded), while applying it is not. An
-  attacker pays the base fee to make us do the cheap half."
-  (:require [datahike.api :as d]))
+  Pricing also enforces the protocol limit on logical transaction expansion."
+  (:require [datahike.experimental.transaction :as tx]))
+
+(def preparation-limit
+  "Maximum logical expansion units in one speculative pricing pass."
+  65536)
 
 (def default-schedule
   "What each unit of work costs.
@@ -134,7 +136,7 @@
   ([db tx-data] (price default-schedule db tx-data))
   ([schedule db tx-data]
    (try
-     (let [report (d/with db tx-data)
+     (let [report (tx/prepare db tx-data preparation-limit)
            datoms (:tx-data report)]
        {:cost   (reduce + (:base schedule) (map #(datom-cost schedule %) datoms))
         :datoms (count datoms)
@@ -151,6 +153,9 @@
         ;; a message anyone can send. The type from `ex-data` is derived from
         ;; the transaction alone and is the same everywhere.
         :error (or (:error (ex-data e)) :transact/failed)}))))
+
+(defn refusal-reason [priced]
+  (if (= :transact/expansion-limit (:error priced)) :preparation-limit :malformed))
 
 (defn afford?
   "Does `priced` fit in what is left of the budget?

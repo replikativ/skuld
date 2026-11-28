@@ -352,7 +352,7 @@
         (let [priced (cost/price schedule db tx-data)]
           (cond
             (:error priced)
-            (assoc priced :ok? false :reason :malformed)
+            (assoc priced :ok? false :reason (cost/refusal-reason priced))
 
             :else
             (let [vs (scope-violations {:sender sender :system-writers system-writers}

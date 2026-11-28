@@ -37,9 +37,9 @@ their guard budget is zero. A redundant assertion produces no change row.
 | Limits | At most 512 fuel per transaction, eight declared read attributes and 32 changes per triggered attribute. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
 | Fee and receipt | Reserve the priced write plus the signed guard limit. A successful write costs the ordinary transaction fee plus one unit per unit consumed. A guard refusal spends the nonce and charges the base fee plus consumed fuel. Receipts list guards, event counts for executed queries and total fuel. Later storage or trusted-invariant refusals retain the fuel charge. |
 
-Fuel measures the contract query. Datahike still prepares the candidate report
-before these checks. The signed guard budget does not bound transaction
-expansion or the cost of discovering which attributes changed. The current
+Signed fuel measures the contract query. Skuld applies a separate
+[transaction preparation limit](transactions.md#transaction-preparation-limit)
+while Datahike builds the candidate report before guard dispatch. The current
 profile exposes the candidate post-state and the per-attribute changes;
 trusted Kontor invariants have the separate four-source interface below.
 
