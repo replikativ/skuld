@@ -395,25 +395,32 @@
 
 (defn- install-attribute-guard [db registration balance base charge]
   (let [attr (:guards registration)
-        binding (or (guard/compile-registration registration)
-                    (guard/compile-change-registration db registration))
+        program (dissoc registration :replaces :immutable?)
+        binding (or (guard/compile-registration program)
+                    (guard/compile-change-registration db program))
+        replaces (:replaces registration)
         cost (:base fees)
         refusal (fn [reason] {:ok? false :reason reason :fee base :apply (charge base)})]
     (cond
       (or (nil? binding)
-          (not (contains? (:schema db) :invariant/v1-attribute))
+          (and (contains? registration :immutable?) (not (boolean? (:immutable? registration))))
+          (and (contains? registration :replaces) (not (string? replaces)))
+          (not (contains? (:schema db) :invariant/guarded-attribute))
           (if (:invariant/change-query binding)
             (not (contains? (:schema db) :invariant/change-query))
             (not= :db.type/long (get-in (:schema db) [attr :db/valueType]))))
       (refusal :invalid-registration)
 
-      (guard/binding-for db attr)
-      (refusal :already-guarded)
-
-      (> cost balance)
-      (refusal :insufficient-funds)
-
-      :else {:ok? true :fee cost :apply (conj (charge cost) binding)})))
+      :else
+      (let [current (guard/binding-for db attr)]
+        (cond
+          (and current (nil? replaces)) (refusal :already-guarded)
+          (not= replaces (:invariant/guard-digest current)) (refusal :stale-guard)
+          (:invariant/immutable? current) (refusal :immutable-guard)
+          (> cost balance) (refusal :insufficient-funds)
+          :else (let [{:keys [guard-digest tx-data]} (guard/revision registration binding)]
+                  {:ok? true :fee cost :guard-digest guard-digest
+                   :apply (into (charge cost) tx-data)}))))))
 
 (defn- admit-registration*
   "Decide, price and produce the transaction installing a guard.
@@ -480,6 +487,6 @@
   (admit-registration* false db policy envelope))
 
 (defn admit-block-registration
-  "Signed installation of an immutable attribute guard."
+  "Signed installation or owner-authorized replacement of an attribute guard."
   [db policy envelope]
   (admit-registration* true db policy envelope))

@@ -4,14 +4,24 @@
   (:require [clojure.edn :as edn]
             [datahike.experimental.contract :as contract]
             [datahike.api :as d]
-            [hasch.core :as hasch]))
+            [hasch.core :as hasch]
+            [skuld.ledger.authz :as authz]
+            [urd.crypto :as crypto]))
 
 (def schema
-  [{:db/ident :invariant/v1-attribute :db/valueType :db.type/keyword
+  [{:db/ident :invariant/guarded-attribute :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-   {:db/ident :invariant/v1-operator :db/valueType :db.type/keyword
+   {:db/ident :invariant/current-guard :db/valueType :db.type/ref
     :db/cardinality :db.cardinality/one}
-   {:db/ident :invariant/v1-bound :db/valueType :db.type/long
+   {:db/ident :invariant/guard-digest :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :invariant/previous-digest :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :invariant/immutable? :db/valueType :db.type/boolean
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :invariant/operator :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :invariant/bound :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}
    {:db/ident :invariant/change-query :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}])
@@ -36,23 +46,35 @@
                (list? call) (= 3 (count call))
                (contains? comparisons (first call)) (int? (last call))
                (= query (predicate-query (first call) (last call))))
-      {:invariant/v1-attribute guards
-       :invariant/v1-operator (keyword (name (first call)))
-       :invariant/v1-bound (long (last call))})))
+      {:invariant/operator (keyword (name (first call)))
+       :invariant/bound (long (last call))})))
 
 (defn binding-for [db attr]
-  (d/q '[:find (pull ?e [:invariant/v1-operator :invariant/v1-bound :invariant/change-query]) .
-         :in $ ?attr :where [?e :invariant/v1-attribute ?attr]] db attr))
+  (d/q '[:find (pull ?r [:invariant/operator :invariant/bound :invariant/change-query
+                         :invariant/guard-digest :invariant/immutable? :invariant/previous-digest]) .
+         :in $ ?attr :where [?e :invariant/guarded-attribute ?attr]
+         [?e :invariant/current-guard ?r]] db attr))
+
+(defn revision [registration program]
+  (let [{:keys [guards replaces immutable?]} registration
+        digest (crypto/bytes->hex
+                (byte-array (hasch/edn-hash [:skuld/guard-revision guards replaces
+                                             (true? immutable?) program])))]
+    {:guard-digest digest
+     :tx-data [(cond-> (assoc program :db/id "guard-revision"
+                              :invariant/guard-digest digest :invariant/immutable? (true? immutable?))
+                 replaces (assoc :invariant/previous-digest replaces))
+               {:invariant/guarded-attribute guards :invariant/current-guard "guard-revision"}]}))
 
 (defn violations [db datoms]
-  (when (contains? (:schema db) :invariant/v1-attribute)
+  (when (contains? (:schema db) :invariant/guarded-attribute)
     (for [[attr changes] (sort-by key (group-by second datoms))
-          :let [{:invariant/keys [v1-operator v1-bound]} (binding-for db attr)]
-          :when (and v1-operator
+          :let [{:invariant/keys [operator bound]} (binding-for db attr)]
+          :when (and operator
                      (some (fn [[_ _ v _ added?]]
                              (and added?
                                   (not (and (int? v)
-                                            ((comparisons (symbol (name v1-operator))) v v1-bound)))))
+                                            ((comparisons (symbol (name operator))) v bound)))))
                            changes))]
       {:attribute attr})))
 
@@ -64,13 +86,12 @@
              (#{:db.type/long :db.type/ref :db.type/string :db.type/keyword}
               (get-in (:schema db) [guards :db/valueType]))
              (vector? reads) (<= (count reads) 8)
-             (every? #(and (qualified-keyword? %) (= (namespace guards) (namespace %))
+             (every? #(and (qualified-keyword? %) (authz/key-namespace? (namespace %))
                            (contains? (:schema db) %)) reads)
              (= (count reads) (count (distinct reads))))
     (try
       (contract/admit contract/version-2 query (set reads) 4 (:schema db))
-      {:invariant/v1-attribute guards
-       :invariant/change-query (binding [*print-readably* true *print-length* nil *print-level* nil *print-meta* false]
+      {:invariant/change-query (binding [*print-readably* true *print-length* nil *print-level* nil *print-meta* false]
                                  (pr-str [reads query]))}
       (catch Exception _ nil))))
 
@@ -105,10 +126,11 @@
     (let [groups (group-by second tx-data)]
       (reduce
        (fn [receipt attr]
-         (if-let [stored (:invariant/change-query (binding-for db-before attr))]
-           (let [r (check-changes db-after attr (groups attr) stored (- budget (:fuel receipt 0)))
-                 result (-> receipt (update :fuel (fnil + 0) (:used r))
-                            (update :guards (fnil conj []) (assoc r :attribute attr)))]
-             (if (= :ok (:status r)) result (reduced (assoc result :reason (:status r)))))
-           receipt))
+         (let [{:invariant/keys [change-query guard-digest]} (binding-for db-before attr)]
+           (if change-query
+             (let [r (check-changes db-after attr (groups attr) change-query (- budget (:fuel receipt 0)))
+                   result (-> receipt (update :fuel (fnil + 0) (:used r))
+                              (update :guards (fnil conj []) (assoc r :attribute attr :guard-digest guard-digest)))]
+               (if (= :ok (:status r)) result (reduced (assoc result :reason (:status r)))))
+             receipt)))
        {} (sort (keys groups))))))

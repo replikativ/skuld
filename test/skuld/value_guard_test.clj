@@ -76,7 +76,8 @@
           (d/transact db guard/schema)
           (d/transact db [{:db/ident attr :db/valueType :db.type/long
                            :db/cardinality :db.cardinality/one}])
-          (d/transact db [(guard/compile-registration {:guards attr :query (guard/predicate-query '>= 1)})])
+          (let [reg {:guards attr :query (guard/predicate-query '>= 1)}]
+            (d/transact db (:tx-data (guard/revision reg (guard/compile-registration reg)))))
           (finally (d/release db))))
       (let [db (d/connect cfg)]
         (try

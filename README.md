@@ -207,7 +207,7 @@ Not "untested" — *not built yet*, and the chain would behave wrongly if used:
   so splitting writes evades the bound.
 - A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
   repeatable, which is a denial-of-service lever.
-- On-chain guard deployment supports metered queries over resolved assertions and retractions, as well as the original integer value predicate. The four-source
+- On-chain guard deployment supports metered queries over resolved assertions and retractions, as well as integer value predicates. A guard may read declared attributes of other accounts. Its owner controls the trigger and can replace the guard by digest or freeze it permanently. The four-source
   guard and rule-program registration API is limited to trusted local installation.
 - Equivocation and unjailing are likewise unreachable from a block:
   `stake/handle-equivocation` and `stake/unjail` have no callers, so slashing

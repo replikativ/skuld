@@ -134,3 +134,66 @@
               [:db.fn/call :sample/function 1]
               [:sample/function 1]]]
     (is (false? (transaction/ordinary-forms? [op])) (pr-str op))))
+
+(deftest cross-account-capacity-and-owner-signed-revisions
+  (let [agency (ident/identity!) theatre (ident/identity!)
+        requested (keyword (:ns agency) "requested") capacity (keyword (:ns theatre) "capacity")
+        cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? false}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        chain :tickets
+        sign-env (fn [{:keys [public private] sender :ns} nonce payload digest]
+                   (merge payload {:chain chain :sender sender :public-key public :nonce nonce
+                                   :signature (crypto/bytes->base64 (<!! (sign/sign private digest)))}))
+        reg (fn [id n r] (sign-env id n {:registration r} (guard/registration-digest chain (:ns id) n r)))
+        tx (fn [id n ops] (sign-env id n {:tx-data ops :fuel 32} (authz/tx-digest chain (:ns id) n ops 32)))
+        submit (fn [h & envs] (:results (block/apply-block conn {:chain chain}
+                                                           {:height h :time h :commit {} :txs envs})))
+        rule {:guards requested :reads [capacity]
+              :query (conj '[:find ?e :in $ $delta :where [$delta ?e _ ?qty :added]]
+                           ['?e capacity '?cap] '[(> ?qty ?cap)])}
+        scalar {:guards requested :query (guard/predicate-query '<= 20)}]
+    (try
+      (doseq [schema [account/schema block/schema guard/schema
+                      (mapv #(hash-map :db/ident % :db/valueType :db.type/long
+                                       :db/cardinality :db.cardinality/one) [requested capacity])]]
+        (d/transact conn schema))
+      (doseq [{:keys [ns genesis]} [theatre agency]]
+        (d/transact conn [{account/key-attr ns :urd.account/genesis (pr-str genesis)
+                           :urd.account/balance 1000000 :urd.account/nonce 0}]))
+      (let [[created missing undeclared installed]
+            (submit 1 (tx theatre 1 [{:db/id "show" capacity 10}])
+                    (reg agency 1 (assoc scalar :replaces "absent"))
+                    (reg agency 2 (assoc rule :reads [])) (reg agency 3 rule))
+            eid (d/q [:find '?e '. :where ['?e capacity 10]] @conn)
+            h1 (:guard-digest installed)
+            order (fn [n qty] (tx agency n [[:db/add eid requested qty]]))
+            replacement (reg agency 7 (assoc scalar :replaces h1 :immutable? true))]
+        (is (:ok? created))
+        (is (= [:stale-guard :invalid-registration nil] (mapv :reason [missing undeclared installed])))
+        (is (string? h1))
+        (let [[ok excess lower forbidden foreign tampered changed accepted]
+              (submit 2 (order 4 9) (order 5 11) (tx theatre 2 [[:db/add eid capacity 5]])
+                      (tx agency 6 [[:db/add eid capacity 99]]) (reg theatre 3 (assoc scalar :replaces h1))
+                      (assoc-in replacement [:registration :immutable?] false) replacement (order 8 15))
+              h2 (:guard-digest changed)]
+          (is (:ok? ok))
+          (is (= h1 (get-in ok [:guards 0 :guard-digest])))
+          (is (= :invariant-violated (:reason excess)))
+          (is (:ok? lower))
+          (is (empty? (:guards lower)))
+          (is (false? (:ok? forbidden)))
+          (is (= :may-not-guard-that-attribute (:reason foreign)))
+          (is (= [:bad-signature 0] ((juxt :reason :fee) tampered)))
+          (is (and (string? h2) (not= h1 h2)))
+          (is (:ok? accepted))
+          (let [[stale locked denied] (submit 3 (reg agency 9 (assoc rule :replaces h1))
+                                              (reg agency 10 (assoc rule :replaces h2)) (order 11 21))]
+            (is (= [:stale-guard :immutable-guard :invariant-violated] (mapv :reason [stale locked denied])))
+            (is (every? pos? (map :fee [stale locked])))
+            (is (= 11 (:nonce (account/account @conn (:ns agency))))))
+          (is (= [h2 h1 true] ((juxt :invariant/guard-digest :invariant/previous-digest :invariant/immutable?)
+                               (guard/binding-for @conn requested))))
+          (is (string? (:invariant/change-query (d/entity @conn [:invariant/guard-digest h1]))))
+          (is (= #{[5 15]} (d/q [:find '?c '?q :where ['?e capacity '?c] ['?e requested '?q]] @conn)))))
+      (finally (d/release conn) (d/delete-database cfg)))))

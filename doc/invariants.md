@@ -1,7 +1,7 @@
 # Invariants
 
 A guard is a Datalog query attached to an attribute. When a transaction touches
-that attribute, the query runs; if it is false, the transaction is refused.
+that attribute, validators evaluate the guard. A metered change query rejects a transaction when it returns a row. A scalar predicate rejects an assertion when the predicate is false.
 
 This is datopia's model: you install an attribute, and you install the invariant
 that guards it.
@@ -10,7 +10,7 @@ that guards it.
 
 In the draft, run `clojure -X:deps prep` once to compile the pinned Datahike
 dependency. Install `skuld.guard/schema` at genesis. An account can register
-one immutable guard on an existing attribute in its identity namespace.
+one active guard on an existing attribute in its identity namespace.
 Sign the following registration with `skuld.guard/registration-digest` and
 submit it in a `:registration` envelope. For example, protect the value 7
 from being removed by any operation, including a map replacement:
@@ -31,7 +31,7 @@ their guard budget is zero. A redundant assertion produces no change row.
 | Input or outcome | Contract semantics |
 | --- | --- |
 | `$delta` | Resolved changes of the guarded attribute. Rows are `[entity attribute value :added]` or `[entity attribute value :retracted]`. Both sides of a cardinality-one replacement are visible. |
-| `$` | Candidate post-state after applying the stamped user forms and before charging the account. Indexed reads are restricted to the registration's declared attributes from the signer's namespace. |
+| `$` | Candidate post-state after applying the stamped user forms and before charging the account. Indexed reads are restricted to declared attributes in identity-owned namespaces, including those of other accounts. |
 | Result | Any result row refuses the business writes. Empty results allow later checks to continue. Guard bindings are read from pre-state; an installation in an earlier envelope of the same block is already effective. |
 | Ordering | Sort guards by attribute, then change rows within a guard by entity ID, operation keyword and value. Every triggered guard draws from the same signed budget. Evaluation stops on the first refusal. |
 | Limits | At most 512 fuel per transaction, eight declared read attributes and 32 changes per triggered attribute. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
@@ -43,12 +43,73 @@ while Datahike builds the candidate report before guard dispatch. The current
 profile exposes the candidate post-state and the per-attribute changes;
 trusted Kontor invariants have the separate four-source interface below.
 
+## Sharing a row across accounts
+
+Suppose a theatre writes capacity and an agency writes requested seats on the same
+performance entity. Both attribute schemas already exist. The agency can sign
+this registration using its own funded account. Here `agency` and `theatre`
+are the identity-derived namespace strings.
+
+```clojure
+(def requested (keyword agency "requested"))
+(def capacity (keyword theatre "capacity"))
+
+(def capacity-guard
+  {:guards requested
+   :reads [capacity]
+   :query (conj '[:find ?show :in $ $delta
+                  :where [$delta ?show _ ?qty :added]]
+                ['?show capacity '?limit]
+                '[(> ?qty ?limit)])})
+```
+
+With a published capacity of 10, an agency request for 9 passes and a request
+for 11 returns a violation. The join requires an existing capacity fact. A
+missing capacity yields no violation in this particular query. The theatre
+can subsequently lower capacity to 5. Its change touches only its own
+attribute and therefore does not run the agency's guard. An agreement that
+must hold in both directions needs a corresponding guard on the theatre's
+capacity, installed by the theatre. The ordinary transaction boundary enforces
+attribute ownership independently of both guards. Declaring a read grants no
+authority to change the theatre's capacity. Protocol attributes such as
+`:urd.account/balance` are outside the declared read set allowed by this profile.
+
+## Replacing or freezing a guard
+
+The owner can replace the current guard by signing a complete registration
+with the expected current digest. Read the digest from the successful
+installation receipt (`:guard-digest`) or directly from the registry.
+
+```clojure
+(def current (skuld.guard/binding-for db requested))
+(def replacement (assoc capacity-guard
+                        :replaces (:invariant/guard-digest current)
+                        :immutable? true))
+;; Sign (skuld.guard/registration-digest chain agency next-nonce replacement).
+;; Submit replacement as the envelope's :registration.
+```
+
+Each successful install or replacement costs 10,000 units. The new program
+applies to later envelopes, including the next envelope in the same block.
+Existing business data is left in place. Reusing an obsolete digest gives
+`:stale-guard`. Omitting `:replaces` on an existing binding gives
+`:already-guarded`. These authenticated refusals spend the nonce and base fee.
+
+Guards are replaceable by default. Setting `:immutable? true` on creation or
+replacement permanently freezes that revision, including for the owner.
+A replacement naming the frozen digest returns `:immutable-guard`. There is
+no unregister operation. The registry keeps every revision, even with Datahike
+history disabled. To audit it, look up `[:invariant/guard-digest digest]` and
+follow `:invariant/previous-digest` to the initial revision. The digest includes
+the target, program, freeze flag and predecessor. Each executed metered guard
+also reports its digest in the transaction receipt.
+
 ## Scalar value guard
 
 Start the beta chain with the same Skuld version on every validator and
 install `skuld.guard/schema` at genesis.
 
-An account may bind one immutable predicate to an existing `:db.type/long`
+An account may bind one predicate to an existing `:db.type/long`
 attribute in its own identity namespace. For example, given the funded
 account namespace `sender`, build the registration as follows.
 
@@ -64,7 +125,7 @@ guard takes effect, including later writes in the same block. A successful
 installation costs 10,000 units. An authenticated duplicate at the next nonce
 costs the base fee and leaves the original binding intact.
 
-The v1 grammar admits one comparison of `?value` against a signed 64-bit
+The scalar grammar admits one comparison of `?value` against a signed 64-bit
 integer literal. Operators are `<`, `<=`, `=`, `>=` and `>`.
 Each asserted value in the produced transaction datoms must satisfy the
 predicate. If any fails, the entire user write is refused with the ordinary
