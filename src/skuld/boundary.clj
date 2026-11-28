@@ -48,16 +48,12 @@
             [skuld.invariant :as inv]
             [skuld.transaction :as transaction]))
 
-(defn admit
-  "Decide, price, and produce the transaction to apply.
-
-  `policy` is node configuration: `{:chain c :schedule s}`.
-  `envelope` is wire data: `{:sender hex :public-key bytes :signature s
-                             :nonce n :tx-data [...]}`.
-
-  Returns `{:ok? bool :reason kw :fee n :apply [...] :violations [...]}`."
-  [conn {:keys [chain schedule] :or {schedule cost/default-schedule} :as _policy}
-   {:keys [sender public-key] :as envelope}]
+(defn admit-prepared
+  "Admit an ordinary envelope against the current connection. On success,
+  ::report is the speculative settlement shared with block storage checks.
+  The block owns the optional single-threaded remaining-unit counter."
+  [conn {:keys [chain schedule] :or {schedule cost/default-schedule} :as policy}
+   {:keys [sender public-key] :as envelope} remaining]
   (let [db (deref conn)]
     (cond
       ;; The chain the sender signed for must be the chain we are. Compared
@@ -96,20 +92,35 @@
       (let [{:keys [payload reason]} (<!! (authz/verify-payload envelope))]
         (if reason
           {:ok? false :reason reason :fee 0 :apply []}
-          (let [settled (account/settle db payload {:schedule schedule})]
+          (let [settled (account/settle db payload (assoc policy :preparation-remaining remaining))]
             (if-not (:ok? settled)
               settled
-              (let [vs (try
-                         (let [forms (:apply settled)]
-                           (inv/violations (d/with db forms) forms))
-                     ;; A guard that throws is a guard that failed, not a
-                     ;; transaction that passed. An invariant query is
-                     ;; attacker-supplied, so a malformed one escaping here
-                     ;; would take the node down on a transaction consensus
-                     ;; has already ordered.
-                         (catch Throwable _ [{:attribute :invariant/threw}]))]
-                (if (seq vs)
-                  (let [refused (account/refusal-settlement db envelope schedule settled)]
-                    (assoc refused :ok? false :reason :invariant-violated
-                           :violations (mapv :attribute vs)))
-                  settled)))))))))
+              (let [forms (:apply settled)
+                    [report violations reason]
+                    (try
+                      (let [report (if remaining
+                                     (cost/prepare db forms Long/MAX_VALUE remaining)
+                                     (d/with db forms))]
+                        [report (inv/violations report forms) nil])
+                      (catch Throwable e
+                        (if (= :block-preparation-limit (:error (ex-data e)))
+                          [nil nil :block-preparation-limit]
+                          [nil [{:attribute :invariant/threw}] nil])))]
+                (cond
+                  reason {:ok? false :reason reason :fee 0 :apply []}
+                  (seq violations)
+                  (assoc (account/refusal-settlement db envelope schedule settled)
+                         :ok? false :reason :invariant-violated
+                         :violations (mapv :attribute violations))
+                  :else (assoc settled ::report report))))))))))
+
+(defn admit
+  "Decide, price, and produce the transaction to apply.
+
+  `policy` is node configuration: `{:chain c :schedule s}`.
+  `envelope` is wire data: `{:sender hex :public-key bytes :signature s
+                             :nonce n :tx-data [...]}`.
+
+  Returns `{:ok? bool :reason kw :fee n :apply [...] :violations [...]}`."
+  [conn policy envelope]
+  (dissoc (admit-prepared conn policy envelope nil) ::report))

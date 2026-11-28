@@ -46,6 +46,8 @@
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [skuld.ledger.account :as account]
+            [skuld.ledger.cost :as cost]
+            [skuld.transaction :as transaction]
             [skuld.ledger.stake :as stake]
             [skuld.ledger.storage :as storage]
             [skuld.boundary :as boundary]
@@ -392,15 +394,94 @@
                      [?e :urd.stake/fees-through ?t]] db))
       0))
 
-(defn- storage-refusal [db policy env admission]
+(defn- postcondition-refusal [db policy env admission]
   (if (contains? env :application)
     ;; The callback already did the metered work. Discard application writes,
     ;; retaining its authenticated fee and nonce when the storage check fails.
     (let [{:keys [eid balance nonce]} (account/account db (:sender env))]
       (assoc (dissoc admission :apply)
              :apply (account/charge-tx-data db {:from-eid eid :from-balance balance
-                                               :from-nonce nonce :fee (:fee admission)})))
+                                                :from-nonce nonce :fee (:fee admission)})))
     (account/refusal-settlement db env (:schedule policy) admission)))
+
+(def max-envelopes 8)
+(def max-block-bytes (* 4 1024 1024))
+(def max-preparation-units 131072)
+(def max-settlement-datoms 1024)
+
+(defn- block-frames [txs]
+  (when-not (and (or (nil? txs) (sequential? txs))
+                 (<= (bounded-count (inc max-envelopes) txs) max-envelopes))
+    (throw (ex-info "Too many envelopes or invalid transaction sequence" {:reason :block-envelope-limit})))
+  (loop [txs (seq txs) frames [] size 0]
+    (if txs
+      (let [x (first txs)
+            frame (cond
+                    (bytes? x) x
+                    (not (map? x)) (wire/encode-envelope nil)
+                    (transaction/bounded-input? x 262144 80 max-block-bytes) (wire/encode-envelope x)
+                    :else (throw (ex-info "Decoded envelope exceeds block input limits"
+                                          {:reason :block-input-limit})))
+            size (+ size (alength ^bytes frame))]
+        (when (> size max-block-bytes)
+          (throw (ex-info "Block envelope bytes exceed allowance" {:reason :block-byte-limit})))
+        (recur (next txs) (conj frames frame) size))
+      {:frames frames :bytes size})))
+
+(defn transactions-fit?
+  "Check structural envelope count and byte limits before voting on a transaction batch."
+  [txs]
+  (try (block-frames txs) true (catch Exception _ false)))
+
+(defn- settlement-report [db admission remaining]
+  (or (::boundary/report admission)
+      (if (:ok? admission)
+        (try
+          (cost/prepare db (:apply admission) Long/MAX_VALUE remaining)
+          (catch clojure.lang.ExceptionInfo e
+            (when-not (= :block-preparation-limit (:error (ex-data e))) (throw e))))
+        ;; The fee and nonce bookkeeping for an authenticated refusal has
+        ;; reserved capacity, bounded by the number of envelopes in a block.
+        (d/with db (:apply admission)))))
+
+(defn- apply-envelope! [conn policy frame remaining settlement-left intents]
+  (let [[env refusal] (wire/decode-envelope frame)
+        admission (cond
+                    refusal {:ok? false :reason refusal :fee 0 :apply []}
+                    (> (count (select-keys env [:registration :tx-data :application])) 1)
+                    {:ok? false :reason :ambiguous-envelope :fee 0 :apply []}
+                    (contains? env :application)
+                    (if-let [admit (:admit-application policy)]
+                      (admit @conn policy env)
+                      {:ok? false :reason :unsupported-application :fee 0 :apply []})
+                    (contains? env :registration)
+                    (deploy/admit-block-registration @conn policy env)
+                    :else (boundary/admit-prepared conn policy env remaining))
+        receipt (dissoc admission ::boundary/report)]
+    (if-not (seq (:apply receipt))
+      receipt
+      (let [report (settlement-report @conn admission remaining)
+            n (count (:tx-data report))
+            refuse! (fn [reason]
+                      (let [refused (postcondition-refusal @conn policy env receipt)]
+                        (d/transact conn (:apply refused))
+                        (assoc refused :ok? false :reason reason)))]
+        (cond
+          (nil? report) {:ok? false :reason :block-preparation-limit :fee 0 :apply []}
+          (and (:ok? receipt) (> n max-settlement-datoms)) (refuse! :settlement-limit)
+          (and (:ok? receipt) (> n @settlement-left))
+          {:ok? false :reason :block-settlement-limit :fee 0 :apply []}
+          :else
+          (let [usage (storage/usage-delta report (:sender env))
+                short (storage/check {:balances (into {} (for [[k _] usage]
+                                                           [k (:balance (account/account @conn k) 0)]))
+                                      :usage usage :rate (:storage-rate policy storage/default-rate)})]
+            (if (seq short)
+              (assoc (refuse! :insufficient-storage) :shortfall (vec short))
+              (let [{:keys [tx-data]} (d/transact conn (:apply receipt))]
+                (when (:ok? receipt) (vswap! settlement-left - n))
+                (vswap! intents into (map (fn [i] [(:sender env) i]) (staking/intents tx-data)))
+                receipt))))))))
 
 (defn apply-block
   "Apply one block. Returns `{:stake s :updates u :results [...]}`.
@@ -411,7 +492,10 @@
   property that matters here: every validator runs this and must produce the
   same datoms, the same app-hash, and the same validator-set updates."
   [conn policy {:keys [height time commit txs]}]
-  (let [st0 (-> (load-stake @conn (:stake-params policy stake/default-params))
+  (let [{:keys [frames bytes]} (block-frames txs)
+        remaining (volatile! max-preparation-units)
+        settlement-left (volatile! max-settlement-datoms)
+        st0 (-> (load-stake @conn (:stake-params policy stake/default-params))
                 (assoc :height height :time time))
 
         ;; 1. Fees recorded by the PREVIOUS block's transactions, distributed
@@ -439,58 +523,9 @@
         ;;    it -- a field would be one the sender wrote.
         intents (volatile! [])
         results
-        (doall
-         (for [frame txs]
-           (let [[env refusal] (cond
-                                 (map? frame) [frame nil]
-                                 (bytes? frame) (wire/decode-envelope frame)
-                                 :else [nil :invalid-envelope])
-                 r (cond
-                     refusal {:ok? false :reason refusal :fee 0 :apply []}
-                     (> (count (select-keys env [:registration :tx-data :application])) 1)
-                     {:ok? false :reason :ambiguous-envelope :fee 0 :apply []}
-                     (contains? env :application)
-                     (if-let [admit (:admit-application policy)]
-                       (admit @conn policy env)
-                       {:ok? false :reason :unsupported-application :fee 0 :apply []})
-                     (contains? env :registration)
-                     (deploy/admit-block-registration @conn policy env)
-                     :else (boundary/admit conn policy env))]
-             (if-not (seq (:apply r))
-               r
-               ;; Storage is a POST-condition: the transaction is applied
-               ;; speculatively, and rolled back as a whole if it leaves any
-               ;; account unable to cover its residency. Checking per-datom
-               ;; would forbid a transaction that grows and shrinks
-               ;; internally, which is legitimate.
-               (let [report (d/with @conn (:apply r))
-                     usage  (storage/usage-delta report (:sender env))
-                     short  (storage/check {:balances (into {} (for [[k _] usage]
-                                                                 [k (:balance (account/account @conn k) 0)]))
-                                            :usage usage
-                                            :rate (:storage-rate policy storage/default-rate)})]
-                 (if (seq short)
-                   ;; Refused for storage. The fee still applies -- a refusal
-                   ;; that wrote nothing would leave the nonce unspent.
-                   ;;
-                   ;; And the RESULT is the refusal, not the admission. This
-                   ;; branch used to transact the refusal and yield `r` anyway,
-                   ;; so `:results` reported `{:ok? true :fee <full price>}`
-                   ;; for a transaction that landed nothing and was charged the
-                   ;; base fee -- measured at a reported 201,366 against an
-                   ;; actual 1,164. Anything reconciling on these results, an
-                   ;; indexer or a fee audit, disagreed with the ledger.
-                   (let [refused (storage-refusal @conn policy env r)]
-                     (d/transact conn (:apply refused))
-                     (assoc refused :ok? false :reason :insufficient-storage
-                            :shortfall (vec short)))
-                   (let [{:keys [tx-data]} (d/transact conn (:apply r))]
-                     (vswap! intents into
-                             (map (fn [i] [(:sender env) i]))
-                             (staking/intents tx-data))
-                     r)))))))
+        (mapv #(apply-envelope! conn policy % remaining settlement-left intents) frames)
 
-;; 3b. Staking intents, applied in block order against the stake state
+        ;; 3b. Staking intents, applied in block order against the stake state
         ;;     the transactions just produced. Pure: `apply-intents` reads a
         ;;     balance function and returns the debits for the caller to
         ;;     transact, so two validators applying the same block cannot
@@ -540,4 +575,7 @@
     (when (:check-conservation? policy true)
       (conservation/assert! @conn))
 
-    {:stake st4 :updates updates :results results :intents intent-results}))
+    {:stake st4 :updates updates :results results :intents intent-results
+     :block-usage {:envelopes (count frames) :bytes bytes
+                   :preparation-units (- max-preparation-units @remaining)
+                   :settlement-datoms (- max-settlement-datoms @settlement-left)}}))

@@ -237,7 +237,7 @@
   protocol overhead, covered by the base fee. The consequence is that the
   applied transaction contains a few more datoms than were paid for, which is
   a constant per transaction and not a lever anyone can pull."
-  [db {:keys [sender nonce tx-data fuel] :or {fuel 0}} {:keys [schedule]}]
+  [db {:keys [sender nonce tx-data fuel] :or {fuel 0}} {:keys [schedule preparation-remaining]}]
   ;; `(or schedule ...)`, NOT a `:or` default in the destructuring. `:or` fires
   ;; only when the key is ABSENT, and every caller in this system passes it
   ;; explicitly: `skuld.block` threads `{:schedule (:schedule policy)}`, which
@@ -274,10 +274,13 @@
             ;; transaction-metadata map is not a row anyone owns.
             with-meta* (conj (vec stamped)
                              {:db/id "datahike.tx" :urd/sender sender})
-            priced (cost/price schedule db with-meta*)
+            priced (cost/price schedule db with-meta* preparation-remaining)
             charge #(charge-tx-data db {:from-eid eid :from-balance balance
                                         :from-nonce (:nonce acct) :fee %})]
         (cond
+          (= :block-preparation-limit (:error priced))
+          {:ok? false :reason :block-preparation-limit :fee 0 :apply []}
+
           (:error priced)
           {:ok? false :reason (cost/refusal-reason priced)
            :fee base :apply (charge base) :error (:error priced)}

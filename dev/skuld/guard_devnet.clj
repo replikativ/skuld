@@ -55,7 +55,7 @@
   (when-not (wire/bounded-text? text limit)
     (throw (ex-info "Invalid batch size or encoding" {:reason :wire-limit})))
   (let [frames (wire/decode-frame (crypto/base64->bytes text) limit)]
-    (when-not (and (vector? frames) (<= (count frames) max-envelopes))
+    (when-not (and (vector? frames) (<= (count frames) (min block/max-envelopes max-envelopes)))
       (throw (ex-info "Invalid batch" {})))
     (mapv (fn [frame]
             (when-not (bytes? frame) (throw (ex-info "Expected CBOR envelope" {})))

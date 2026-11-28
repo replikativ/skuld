@@ -120,6 +120,18 @@
     (+ (if added? (:datom-added schedule) (:datom-retracted schedule))
        (* (:byte schedule) (value-bytes (nth datom 2))))))
 
+(defn prepare
+  "Prepare against a single block executor's remaining units. Every attempted
+  pass consumes its actual units, including work preceding an exception."
+  [db forms per-pass remaining]
+  (let [limit (if remaining (min per-pass @remaining) per-pass)]
+    (try
+      (tx/prepare db forms limit (when remaining #(vswap! remaining - %)))
+      (catch clojure.lang.ExceptionInfo e
+        (if (and remaining (< limit per-pass) (= :transact/expansion-limit (:error (ex-data e))))
+          (throw (ex-info "Block preparation allowance exhausted" {:error :block-preparation-limit} e))
+          (throw e))))))
+
 (defn price
   "What applying `tx-data` to the database value `db` would cost.
 
@@ -134,9 +146,10 @@
   validator runs the same transaction against the same database and gets the
   same exception."
   ([db tx-data] (price default-schedule db tx-data))
-  ([schedule db tx-data]
+  ([schedule db tx-data] (price schedule db tx-data nil))
+  ([schedule db tx-data remaining]
    (try
-     (let [report (tx/prepare db tx-data preparation-limit)
+     (let [report (prepare db tx-data preparation-limit remaining)
            datoms (:tx-data report)]
        {:cost   (reduce + (:base schedule) (map #(datom-cost schedule %) datoms))
         :datoms (count datoms)

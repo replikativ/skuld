@@ -35,7 +35,7 @@ their guard budget is zero. A redundant assertion produces no change row.
 | Result | Any result row refuses the business writes. Empty results allow later checks to continue. Guard bindings are read from pre-state; an installation in an earlier envelope of the same block is already effective. |
 | Ordering | Sort guards by attribute, then change rows within a guard by entity ID, operation keyword and value. Every triggered guard draws from the same signed budget. Evaluation stops on the first refusal. |
 | Limits | At most 512 fuel per transaction, eight declared read attributes and 32 changes per triggered attribute. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
-| Fee and receipt | Reserve the priced write plus the signed guard limit. A successful write costs the ordinary transaction fee plus one unit per unit consumed. A guard refusal spends the nonce and charges the base fee plus consumed fuel. Receipts list guards, event counts for executed queries and total fuel. Later storage or trusted-invariant refusals retain the fuel charge. |
+| Fee and receipt | Reserve the priced write plus the signed guard limit. A successful write costs the ordinary transaction fee plus one unit per unit consumed. A guard refusal spends the nonce and charges the base fee plus consumed fuel. Receipts list guards, event counts for executed queries and total fuel. Later storage or trusted-invariant refusals retain the fuel charge. A block-capacity deferral charges zero and preserves the nonce. |
 
 Signed fuel measures the contract query. Skuld applies a separate
 [transaction preparation limit](transactions.md#transaction-preparation-limit)

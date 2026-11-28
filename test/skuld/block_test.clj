@@ -152,13 +152,10 @@
     (let [alice (kp) bob (kp)
           c (node alice bob)
           _ (genesis-stake c :v)
-          ;; A write far larger than the sender can cover residency for. The
-          ;; balance is 10,000,000 and the rate is per byte per block, so a few
-          ;; thousand entities is comfortably over.
-          big (vec (for [i (range 4000)]
-                     {:db/id (- (inc i)) (keyword (hex alice) "note") (str "row-" i)}))
+          big (mapv (fn [i] {:db/id (str "row-" i) (keyword (hex alice) "note") "hello"})
+                    (range 4))
           before (:balance (account/account @c (hex alice)))
-          r (block/apply-block c policy
+          r (block/apply-block c (assoc policy :storage-rate 1000000000)
                                {:height 1 :time 1000 :commit {:v {:power 5 :vote :commit}}
                                 :txs [(envelope alice 1 big)]})
           result (first (:results r))
@@ -228,3 +225,58 @@
         (is (every? zero? (map :fee (butlast results))))
         (is (some? (find-note "accepted"))))
       (finally (d/release c)))))
+
+(deftest block-input-is-checked-before-mutation
+  (let [alice (kp) c (node alice (kp))
+        write (envelope alice 1 [{:db/id "a" (keyword (hex alice) "note") "hello"}])
+        before @c
+        apply! #(block/apply-block c policy {:height 1 :time 1 :commit {} :txs %})]
+    (try
+      (is (block/transactions-fit? (repeat block/max-envelopes write)))
+      (is (block/transactions-fit? [(byte-array block/max-block-bytes)]))
+      (doseq [[reason txs] [[:block-envelope-limit (repeat write)]
+                            [:block-byte-limit [write (byte-array block/max-block-bytes)]]]]
+        (is (false? (block/transactions-fit? txs)))
+        (is (= reason (try (apply! txs) nil
+                           (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
+        (is (= (:max-tx before) (:max-tx @c)))
+        (is (= (vec (d/datoms before :eavt)) (vec (d/datoms @c :eavt)))))
+      (finally (d/release c)))))
+
+(deftest block-capacity-and-replay
+  (let [alice (kp) bob (kp)
+        env (fn [nonce text] (envelope alice nonce [{:db/id text (keyword (hex alice) "note") text}]))
+        first-env (env 1 "first") next-env (env 2 "second")
+        apply! (fn [conn h xs] (block/apply-block conn policy {:height h :time h :commit {} :txs xs}))
+        baseline (node alice bob)]
+    (try
+      (let [first-block (apply! baseline 1 [first-env])
+            {:keys [settlement-datoms preparation-units]} (:block-usage first-block)
+            expected (select-keys (first (:results first-block)) [:fee :ok?])]
+        (doseq [[cap reason] [[:work :block-preparation-limit] [:datoms :block-settlement-limit]]]
+          (let [c (node alice bob)]
+            (try
+              (let [out (with-redefs [block/max-preparation-units (if (= cap :work) preparation-units
+                                                                      block/max-preparation-units)
+                                      block/max-settlement-datoms (if (= cap :datoms) settlement-datoms
+                                                                      block/max-settlement-datoms)]
+                          (apply! c 1 [first-env next-env]))
+                    [accepted deferred] (:results out)]
+                (is (= expected (select-keys accepted [:fee :ok?])))
+                (is (= [false reason 0 []] ((juxt :ok? :reason :fee :apply) deferred)))
+                (is (= settlement-datoms (get-in out [:block-usage :settlement-datoms])))
+                (is (= 1 (:nonce (account/account @c (hex alice)))))
+                (is (:ok? (first (:results (apply! c 2 [next-env])))))
+                (is (= 2 (:nonce (account/account @c (hex alice))))))
+              (finally (d/release c)))))
+        (let [c (node alice bob)]
+          (try
+            (let [out (with-redefs [block/max-settlement-datoms (dec settlement-datoms)]
+                        (apply! c 1 [first-env]))
+                  receipt (first (:results out))]
+              (is (= :settlement-limit (:reason receipt)))
+              (is (pos? (:fee receipt)))
+              (is (= 1 (:nonce (account/account @c (hex alice)))))
+              (is (zero? (get-in out [:block-usage :settlement-datoms]))))
+            (finally (d/release c)))))
+      (finally (d/release baseline)))))

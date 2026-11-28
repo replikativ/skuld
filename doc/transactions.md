@@ -33,10 +33,9 @@ lookup refs against the candidate database.
 
 Attribute positions take keywords. `:db/id` identifies an entity in a map.
 The two permitted Datahike metadata attributes are `:db.valid/from` and
-`:db.valid/to`, which support Kontor's valid-time posting metadata. Other
-`db` and `db.*` attributes, explicit transaction IDs on operation vectors,
-CAS, purge, entity predicates and transaction-function calls fall outside this
-profile. Nested maps follow the same attribute rule. Datahike validates values
+`:db.valid/to`, which support Kontor's valid-time posting metadata. The ordinary signed-write profile **forbids schema writes, CAS, purge,
+entity predicates and transaction-function calls**. It also rejects other
+`db` and `db.*` attributes and explicit transaction IDs on operation vectors. Nested maps follow the same attribute rule. Datahike validates values
 against the installed schema. Ownership and invariants still check the resolved
 changes, including implicit retractions.
 
@@ -100,6 +99,9 @@ accounting entries for trusted invariants and storage checks.
 | `:bad-signature` | Ed25519 verification failed | 0 |
 | `:bad-nonce` | not exactly one more than stored; carries `:expected`/`:got` | 0 |
 | `:cannot-pay-base-fee` | balance below the base fee | 0 |
+| `:block-preparation-limit` | block preparation capacity exhausted | 0, nonce available |
+| `:block-settlement-limit` | candidate fits a fresh block but exceeds the remaining datom allowance | 0, nonce available |
+| `:settlement-limit` | candidate exceeds the full per-block settlement size | authenticated refusal fee |
 | `:preparation-limit` | the pricing pass exhausted its logical expansion allowance | base |
 | `:malformed` | the `d/with` threw; carries an `:error` keyword | base |
 | `:out-of-scope` | wrote something not yours; carries `[{:attr :reason}]` | base |
@@ -109,7 +111,7 @@ accounting entries for trusted invariants and storage checks.
 
 The two tiers are deliberate. **A refusal that names no authenticated payer
 costs nothing** — charging a bad signature would take a fee from whoever the
-forger claimed to be. Charging starts once the nonce and base-fee checks succeed.
+forger claimed to be. Block-capacity deferrals also leave the balance and nonce available for resubmission.
 
 Measured on a fresh account with the default schedule:
 
@@ -122,9 +124,9 @@ Measured on a fresh account with the default schedule:
 {:ok? false :reason :invariant-violated :violations [:<alice>/note] :fee 1164}
 ```
 
-## A refused transaction still transacts
+## Charged refusals
 
-It applies the fee and the nonce bump without the sender's effects. A refusal
+An authenticated, charged refusal applies only the fee and nonce bump. A refusal
 that wrote nothing would leave the nonce unspent, and a transaction that can be
 retried for free after being refused is a free retry loop.
 
@@ -134,7 +136,7 @@ consumer reconciling on `:fee` off by a per-transaction constant.
 
 ## Storage is a post-condition
 
-After a transaction is admitted, the block applies it speculatively and checks
+The block reuses the ordinary write’s complete settlement report and checks
 that every affected account can still cover its residency. If not, the whole
 transaction is rolled back and the fee applied.
 
@@ -185,6 +187,69 @@ If preparation exceeds the limit, the receipt records `:preparation-limit`.
 Only the base fee and nonce advance. Guard evaluation starts after successful
 preparation and draws from the separately signed `:fuel` allowance. The
 expansion limit leaves successful transaction fees unchanged. It covers the
-pricing pass. Decoding, ownership stamping, schema and index maintenance, and
-preparing the final transaction with its accounting entries have work outside
-this counter.
+pricing pass. A separate block allowance also covers logical expansion in
+speculative settlement. Decoding, ownership lookups, trusted invariant queries,
+physical index work, and the final Datahike commit have costs outside this counter.
+
+## Block capacity
+
+| Resource | Draft ceiling | Enforcement |
+|---|---:|---|
+| Submitted envelopes | 8 | Check before touching the ledger. Every envelope occupies a slot. |
+| Envelope bytes combined | 4 MiB | Sum actual frame lengths, including malformed frames. In-process maps use their archival CBOR encoding. |
+| Logical preparation units | 131,072 | Share actual units across ordinary pricing and successful admission’s settlement preview, including attempted passes that throw or lead to a refusal. |
+| Datoms in successful settlements | 1,024 | Count the complete preview, including fee and nonce datoms. Debit the allowance upon successful commit. |
+
+A block exceeding either structural limit is invalid as a whole. Validators
+can call `skuld.block/transactions-fit?` on the proposed envelope sequence.
+The Tendermint adapter checks a proposal’s `:txs` before content hashing. A
+custom proposal wrapper must check its enclosed sequence before voting.
+`apply-block` repeats structural validation before changing the database.
+For decoded map input the encoder first bounds the tree at 262,144 nodes,
+depth 80 and 4 MiB of counted scalar material.
+
+Execution follows envelope order. An envelope that exceeds the block's
+remaining preparation allowance stops at that unit. A settlement that fits a
+fresh block but exceeds the remaining datom allowance is deferred. Both
+outcomes charge zero and preserve the nonce. Work already performed stays in
+the block counter. Subsequent envelopes can use remaining capacity. A
+settlement larger than 1,024 datoms on its own is refused permanently under
+these limits and follows the same fee rule as a storage refusal. For an
+ordinary write this is the price of an empty settlement plus consumed guard fuel. In all cases
+`:block-usage` reports envelope count, bytes, preparation units and committed
+settlement datoms.
+
+Each charged refusal still needs a small protocol transaction to collect the
+fee and advance the nonce. The envelope-count limit bounds their number.
+Staking transitions, trusted application callbacks, conservation checks and
+Datahike's physical index writes have separate costs. The limits apply to a
+block's transaction payload. They provide no wall-clock deadline.
+
+### File-store calibration
+
+Three pairs of independently seeded file stores applied the same signed
+frames and reopened to check persisted state. Each pair agreed on every fee,
+resource counter, final balance, nonce, posting count and remaining tree facts.
+The following times are local medians in milliseconds, measured around
+`apply-block` through commit and conservation checking. Signing and initial
+seeding happened before timing.
+
+| Block | Envelope bytes | Preparation units | Settlement datoms | Apply ms | Replay ms |
+|---|---:|---:|---:|---:|---:|
+| Eight two-leg Kontor invoices | 10,088 | 584 | 232 | 403 | 307 |
+| Eight component roots, 32 children each | 2,984 | 5,336 | 568 | 279 | 270 |
+| One invoice padded to 256 KiB | 262,144 | 73 | 29 | 46 | 54 |
+| One invoice padded to 1 MiB | 1,048,576 | 73 | 29 | 110 | 61 |
+| Four invoices filling a 4 MiB block | 4,194,304 | 292 | 116 | 317 | 245 |
+
+The padded invoices use deterministic pseudorandom ASCII narration.
+Retaining the 1 MiB envelope limit accommodates the largest measured
+invoice. The 4 MiB block budget allows four such frames. The datom ceiling
+leaves headroom above the 568-datom cascade sample, and the preparation
+allowance is twice the existing per-write pricing limit. These are draft
+policy choices. The samples cover the listed workloads on one machine.
+To repeat the measurements from the Skuld checkout:
+
+```sh
+JAVA_TOOL_OPTIONS='-XX:ActiveProcessorCount=3 -Xmx1500m' clojure -Sdeps '{:paths ["src" "dev"]}' -M -m skuld.block-cost
+```

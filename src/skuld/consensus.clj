@@ -114,7 +114,7 @@
   [local-driver application-valid?]
   (when-not (:height-aware-validation? (node/capabilities (tm/make)))
     (throw (ex-info "Skuld stake validation requires height-aware Urd Tendermint" {})))
-  {:valid-fn (every-pred tm/valid-content-id? application-valid?)
+  {:valid-fn (every-pred #(block/transactions-fit? (:txs %)) tm/valid-content-id? application-valid?)
    :valid-at-height?
    (fn [h proposal]
      (let [{:keys [height pending]} (local-driver)

@@ -124,3 +124,13 @@
     (is (transaction/input-fits? [(byte-array n)]))
     (is (not (transaction/input-fits? [(byte-array (quot n 2)) (byte-array (inc (quot n 2)))])))
     (is (not (transaction/input-fits? [(.repeat "é" (inc (quot n 2)))])))))
+
+(deftest ordinary-profile-forbids-administrative-operations
+  (doseq [op [{:db/ident :sample/code :db/index true}
+              [:db/add 1 :db/index true]
+              [:db.fn/cas 1 :sample/value 1 2]
+              [:db/purge 1 :sample/value 1]
+              [:db.purge/entity 1]
+              [:db.fn/call :sample/function 1]
+              [:sample/function 1]]]
+    (is (false? (transaction/ordinary-forms? [op])) (pr-str op))))

@@ -3,28 +3,28 @@
 
 (def max-scalar-bytes 1048576)
 
-(defn- scalar-weight [x]
+(defn- scalar-weight [x limit]
   ;; UTF-8 bytes for text. Check UTF-16 length before allocating a bounded
   ;; temporary byte array. Keyword spelling includes its colon and namespace.
   (cond
     (or (string? x) (keyword? x) (symbol? x))
     (let [s (str x)]
-      (if (> (count s) max-scalar-bytes) (inc max-scalar-bytes)
+      (if (> (count s) limit) (inc limit)
           (alength (.getBytes s java.nio.charset.StandardCharsets/UTF_8))))
     (bytes? x) (alength ^bytes x)
     (instance? java.math.BigDecimal x)
     (quot (+ 8 (.bitLength (.unscaledValue ^java.math.BigDecimal x))) 8)
     (instance? java.math.BigInteger x) (quot (+ 8 (.bitLength ^java.math.BigInteger x)) 8)
-    (instance? clojure.lang.BigInt x) (scalar-weight (biginteger x))
-    (ratio? x) (+ (scalar-weight (numerator x)) (scalar-weight (denominator x)))
+    (instance? clojure.lang.BigInt x) (scalar-weight (biginteger x) limit)
+    (ratio? x) (+ (scalar-weight (numerator x) limit) (scalar-weight (denominator x) limit))
     (or (nil? x) (boolean? x) (number? x) (uuid? x) (inst? x) (char? x)) 0
-    :else (inc max-scalar-bytes)))
+    :else (inc limit)))
 
-(defn input-fits? [tx-data]
-  (let [nodes (volatile! 65536)
-        bytes-left (volatile! max-scalar-bytes)]
+(defn bounded-input? [tx-data max-nodes max-depth max-bytes]
+  (let [nodes (volatile! max-nodes)
+        bytes-left (volatile! max-bytes)]
     (letfn [(visit [form depth]
-              (and (<= depth 64) (pos? @nodes)
+              (and (<= depth max-depth) (pos? @nodes)
                    (do
                      (vswap! nodes dec)
                      (cond
@@ -34,8 +34,11 @@
                                       true (reduced false)))
                                   true form)
                        (coll? form) (every? #(visit % (inc depth)) form)
-                       :else (not (neg? (vswap! bytes-left - (scalar-weight form))))))))]
+                       :else (not (neg? (vswap! bytes-left - (scalar-weight form max-bytes))))))))]
       (visit tx-data 0))))
+
+(defn input-fits? [tx-data]
+  (bounded-input? tx-data 65536 64 max-scalar-bytes))
 
 (defn- data-attribute? [a]
   (and (keyword? a)

@@ -6,7 +6,7 @@
         org.replikativ/urd {:mvn/version "0.1.20"}
         org.replikativ/netz {:mvn/version "0.1.104"}
         org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
-                                 :git/sha "ae84b221e68556a951697202cc29be49f86a70b5"}
+                                 :git/sha "fd5ab73af468ef38ee967f1f79aa9611a0152c62"}
 
         ;; Draft pin for the shared transition API. Use its Clojars release
         ;; before publishing Skuld so Maven consumers receive the dependency.
