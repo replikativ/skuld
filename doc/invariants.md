@@ -75,15 +75,22 @@ helper and experimental rule-program metadata stay outside signed block
 registration. The live legacy evaluator reads the query and the four sources;
 it does not resolve stored rule programs as a fifth argument.
 
+A signed posting can carry Datahike business valid time on its transaction
+entity via `:db.valid/from` and `:db.valid/to`. These describe the business
+interval; Datahike records transaction time in `:db/txInstant`. The integration
+test uses Kontor's posting builder and its shipped account-active invariant.
+
 ### Four sources
 
-A guard is evaluated against four databases at once:
+Skuld passes Kontor the immutable transaction report and the transaction
+forms used to prepare it. Guard dispatch examines the resolved additions and
+retractions. Each triggered trusted query receives these four sources:
 
 | | |
 |---|---|
 | `$before` | the database as it is |
 | `$after` | the database with the transaction applied |
-| `$empty+datoms` | an empty database containing only this transaction's datoms |
+| `$empty+datoms` | an isolated database seeded for lookup refs and updated with the transaction forms |
 | `$datoms` | the raw transaction operations |
 
 That is what lets a guard express a *transition* rather than a state — a

@@ -157,7 +157,7 @@
 
   An allowlist instead of an identity exemption. Anything else on the
   transaction entity is refused."
-  #{:db/txInstant :urd/sender :urd/fee})
+  #{:db/txInstant :urd/sender :urd/fee :db.valid/from :db.valid/to})
 
 (def tx-entity-ids
   "Every id datahike reads as \"the transaction entity\".

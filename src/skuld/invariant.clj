@@ -43,27 +43,14 @@
   not name what a transaction touches: it broke attribute scoping
   (`skuld.ledger.authz`), it broke row ownership through the `:db/isComponent`
   cascade (`skuld.ledger.ownership`), and it breaks invariant dispatch here. The
-  fix composes rather than accumulating special cases, and it reuses the
-  `d/with` that pricing already runs.
+  dispatcher reads the settled candidate report from the boundary.
 
-  ## Why this reaches a private var
-
-  `invariant-holds?` is private in kontor. Calling it is deliberate and
-  temporary: the alternative is to re-implement the four-source evaluation
-  here, which would fork the semantics we are trying to reuse. The dispatch is
-  what we are correcting, not the evaluation.
-
-  The proper home for this fix is kontor -- it is a bug there too, since a
-  retention sweep or legal-hold release that retracts an entity hits the same
-  wall. This namespace is what lets urd proceed without blocking on that."
+  Trusted four-source queries reuse Kontor's prepared transition. Signed
+  value guards use their own restricted evaluator on the same report."
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [skuld.guard :as guard]
             [kontor.invariant :as kinv]))
-
-(def ^:private holds?
-  "kontor's per-attribute evaluation, reached by var because it is private."
-  (deref #'kinv/invariant-holds?))
 
 (def ^:private rule-query
   '[:find ?q . :in $ ?a :where [?e :invariant/rule ?a] [?e :invariant/query ?q]])
@@ -72,9 +59,7 @@
   "Attributes of the datoms `tx-data` PRODUCES against `db`.
 
   The whole correction in one function. Takes a report when the caller
-  already has one -- the boundary prices before it validates, and running
-  `d/with` twice for the same transaction is the duplication this design
-  exists to avoid."
+  already has one, including the candidate settlement in block admission."
   ([db tx-data] (touched-attributes (d/with db tx-data)))
   ([report]
    ;; Assert the shape we WANT, not the one shape we got wrong. A price map
@@ -128,19 +113,14 @@
 
   `nil` can never enter the attribute set here, so the unbound-match
   behaviour that makes `retractEntity` trigger everything cannot arise."
-  [conn report tx-data schema]
-  ;; Before anything is evaluated: a query being registered by THIS
-  ;; transaction must be one kontor would have accepted. Throws, which the
-  ;; boundary turns into a refusal.
+  [report tx-data]
   (assert-registrations-valid! (:tx-data report))
-  (into (vec (guard/violations @conn (:tx-data report)))
-        (keep (fn [a]
-                (when-let [q (d/q rule-query @conn a)]
-                  ;; A guard that throws is a guard that FAILED. Treating a
-                  ;; throw as a pass would make a malformed query the way past
-                  ;; every invariant; letting it escape would take the node
-                  ;; down on a transaction consensus already ordered.
-                  (when-not (try (holds? q conn tx-data schema)
-                                 (catch Throwable _ false))
-                    {:attribute a :query q}))))
-        (sort (touched-attributes report))))
+  (let [transition (kinv/prepare-transition report tx-data)
+        before (:db-before transition)]
+    (into (vec (guard/violations before (:tx-data transition)))
+          (keep (fn [a]
+                  (when-let [q (d/q rule-query before a)]
+                    (when-not (try (kinv/holds-on-transition? (edn/read-string q) transition)
+                                   (catch Throwable _ false))
+                      {:attribute a :query q}))))
+          (sort (touched-attributes report)))))

@@ -1,7 +1,7 @@
 (ns skuld.boundary
   "The whole transaction boundary, in one place.
 
-      signature -> nonce -> funds -> ONE d/with -> scope -> invariants -> charge
+      signature -> nonce -> funds -> price and scope -> invariants -> charge
 
   ## Policy and envelope are separate arguments, deliberately
 
@@ -27,15 +27,12 @@
   run Datalog someone else wrote. Doing the expensive half first is how a node
   is made to work hard for a message anyone can send.
 
-  ## One d/with, four answers
+  ## Transaction reports
 
-  The speculative transaction is run ONCE and gives us the price, the scope
-  check, the invariant dispatch, and the effects to apply.
-
-  Computing any of these from the SUBMITTED tx-data instead is the single
-  mistake this codebase has made three times -- in attribute scoping, in row
-  ownership through the `:db/isComponent` cascade, and in invariant dispatch.
-  Submitted forms do not name what a transaction touches.
+  Settlement prices and authorizes the stamped user operations. For an
+  accepted candidate, the boundary prepares a report over the complete
+  settlement, including the fee and nonce. Guard dispatch and evaluation
+  share that report. Storage accounting and commit happen in block/apply-block.
 
   ## A refused transaction still transacts
 
@@ -43,6 +40,7 @@
   refusal that wrote nothing would leave the nonce unspent, and a transaction
   that can be retried for free after being refused is a free retry loop."
   (:require [clojure.core.async :refer [<!!]]
+            [datahike.api :as d]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]
@@ -97,12 +95,9 @@
                                     {:schedule schedule})]
         (if-not (:ok? settled)
           settled
-          ;; `(:report priced)`, not `priced`. The price map has a `:tx-data`
-          ;; key only via its report, so passing the map yields an EMPTY
-          ;; attribute set and every invariant silently fails to fire.
-          (let [priced (cost/price schedule db (:apply settled))
-                vs (try
-                     (inv/violations conn (:report priced) (:apply settled) (:schema db))
+          (let [vs (try
+                     (let [forms (:apply settled)]
+                       (inv/violations (d/with db forms) forms))
                      ;; A guard that throws is a guard that failed, not a
                      ;; transaction that passed. An invariant query is
                      ;; attacker-supplied, so a malformed one escaping here
