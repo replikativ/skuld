@@ -8,7 +8,17 @@ that guards it.
 
 ## Signed deployment through a block
 
-Install `skuld.guard/schema` at chain genesis to enable the v1 registry.
+For a new chain, pin the guard-capable Skuld version on every validator
+and install `skuld.guard/schema` at genesis. The guarded long attribute
+must also exist before its owner registers the predicate.
+
+An existing chain needs a coordinated application upgrade. This version
+dispatches registration envelopes directly in block execution and has no
+activation-height switch. Adding the registry schema alone does not preserve
+historical envelope handling. Before deploying on a running chain, define a
+common activation height, preserve the old block rules below it and verify
+replay across the boundary. The Datahike file-store upgrade drill exercises
+storage compatibility using the same Skuld rules in both processes.
 An account may bind one immutable predicate to an existing `:db.type/long`
 attribute in its own identity namespace. For example, given the funded
 account namespace `sender`, build the registration as follows.
