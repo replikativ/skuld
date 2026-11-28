@@ -4,6 +4,7 @@
             [datahike.api :as d]
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
+            [skuld.client :as client]
             [skuld.boundary :as boundary]
             [skuld.guard :as guard]
             [skuld.ident :as ident]
@@ -41,9 +42,9 @@
                         (is (= result (apply! replica)))
                         result))
         submit #(submit-with %1 {} %2)
-        lock-old '[:find ?e :in $ $delta :where [$delta ?e _ ?v :retracted] [(= ?v 7)]]
-        reject-negative (conj '[:find ?e :in $ $delta :where [$delta ?e _ _ :added]]
-                              ['?e b '?n] '[(< ?n 0)])]
+        lock-old '[:find ?e :in $before $after $delta :where [$delta ?e _ ?v :retracted] [(= ?v 7)]]
+        reject-negative (conj '[:find ?e :in $before $after $delta :where [$delta ?e _ _ :added]]
+                              ['$after '?e b '?n] '[(< ?n 0)])]
     (try
       (doseq [conn [c replica]]
         (doseq [schema [account/schema block/schema guard/schema
@@ -152,8 +153,8 @@
         submit (fn [h & envs] (:results (block/apply-block conn {:chain chain}
                                                            {:height h :time h :commit {} :txs envs})))
         rule {:guards requested :reads [capacity]
-              :query (conj '[:find ?e :in $ $delta :where [$delta ?e _ ?qty :added]]
-                           ['?e capacity '?cap] '[(> ?qty ?cap)])}
+              :query (conj '[:find ?e :in $before $after $delta :where [$delta ?e _ ?qty :added]]
+                           ['$after '?e capacity '?cap] '[(> ?qty ?cap)])}
         scalar {:guards requested :query (guard/predicate-query '<= 20)}]
     (try
       (doseq [schema [account/schema block/schema guard/schema
@@ -198,4 +199,39 @@
                                (guard/binding-for @conn requested))))
           (is (string? (:invariant/change-query (d/entity @conn [:invariant/guard-digest h1]))))
           (is (= #{[5 15]} (d/q [:find '?c '?q :where ['?e capacity '?c] ['?e requested '?q]] @conn)))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest confirmed-booking-price-uses-pre-state
+  (let [id (client/signer (client/new-identity))
+        price (keyword (:ns id) "price")
+        status (keyword (:ns id) "status")
+        cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? false}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        submit (fn [h & envelopes]
+                 (:results (block/apply-block conn {:chain :bookings}
+                                              {:height h :time h :commit {} :txs envelopes})))
+        write (fn [n ops] (client/sign-write id :bookings n ops 32))
+        rule {:guards price :reads [status]
+              :query (conj '[:find ?booking :in $before $after $delta
+                             :where [$delta ?booking _ _ :added]]
+                           ['$before '?booking status :confirmed])}]
+    (try
+      (doseq [schema [account/schema block/schema guard/schema
+                      [{:db/ident price :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                       {:db/ident status :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}]]]
+        (d/transact conn schema))
+      (d/transact conn (account/credit-tx-data @conn (:ns id) 1000000 (:genesis id)))
+      (let [[created installed] (submit 1 (write 1 [{:db/id "booking" price 10 status :confirmed}])
+                                        (client/sign-guard id :bookings 2 rule))
+            booking (d/q [:find '?e '. :where ['?e price 10]] @conn)
+            [refused] (submit 2 (write 3 [{:db/id booking price 20 status :draft}]))]
+        (is (every? :ok? [created installed]))
+        (is (= :invariant-violated (:reason refused)))
+        (is (pos? (:fuel refused)))
+        (is (= [10 :confirmed] ((juxt price status) (d/entity @conn booking))))
+        (let [[released repriced] (submit 3 (write 4 [[:db/add booking status :draft]])
+                                         (write 5 [[:db/add booking price 20]]))]
+          (is (every? :ok? [released repriced]))
+          (is (= 20 (price (d/entity @conn booking))))))
       (finally (d/release conn) (d/delete-database cfg)))))

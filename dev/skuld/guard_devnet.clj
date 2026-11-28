@@ -84,7 +84,7 @@
 
 (defn- demo-registration [attr]
   {:guards attr :reads []
-   :query '[:find ?e :in $ $delta :where [$delta ?e _ ?v ?op]
+   :query '[:find ?e :in $before $after $delta :where [$delta ?e _ ?v ?op]
             (or-join [?v ?op] (and [(= ?op :added)] [(< ?v 0)]) [(= ?op :retracted)])]})
 
 (defn envelopes [id chain]

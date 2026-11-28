@@ -92,12 +92,13 @@
                            (contains? (:schema db) %)) reads)
              (= (count reads) (count (distinct reads))))
     (try
-      (contract/admit contract/version-2 query (set reads) 4 (:schema db))
+      (contract/admit contract/transition-profile query (set reads) 4
+                      {'$before (:schema db) '$after (:schema db)})
       {:invariant/change-query (binding [*print-readably* true *print-length* nil *print-level* nil *print-meta* false]
                                  (pr-str [reads query]))}
       (catch Exception _ nil))))
 
-(defn- check-changes [after attr changes stored remaining]
+(defn- check-changes [before after attr changes stored remaining]
   (cond
     (> (count changes) 32) {:status :change-limit :used 0}
     (not-every? (fn [[_ _ v]] (or (int? v)
@@ -111,7 +112,8 @@
                     (sort-by (juxt first last #(nth % 2)))
                     vec)
           r (try
-              (contract/execute contract/version-2 query (set reads) 4 after rows remaining)
+              (contract/execute contract/transition-profile query (set reads) 4
+                                {'$before before '$after after} rows remaining)
               (catch clojure.lang.ExceptionInfo e
                 ;; An index or schema change can invalidate a previously admitted program.
                 (if (= :contract/unsupported (:error (ex-data e)))
@@ -130,7 +132,7 @@
        (fn [receipt attr]
          (let [{:invariant/keys [change-query guard-digest]} (binding-for db-before attr)]
            (if change-query
-             (let [r (check-changes db-after attr (groups attr) change-query (- budget (:fuel receipt 0)))
+             (let [r (check-changes db-before db-after attr (groups attr) change-query (- budget (:fuel receipt 0)))
                    result (-> receipt (update :fuel (fnil + 0) (:used r))
                               (update :guards (fnil conj []) (assoc r :attribute attr :guard-digest guard-digest)))]
                (if (= :ok (:status r)) result (reduced (assoc result :reason (:status r)))))

@@ -6,12 +6,13 @@
         org.replikativ/urd {:mvn/version "0.1.20"}
         org.replikativ/netz {:mvn/version "0.1.104"}
         org.replikativ/datahike {:git/url "https://github.com/replikativ/datahike.git"
-                                 :git/sha "fd5ab73af468ef38ee967f1f79aa9611a0152c62"}
+                                 :git/sha "9821c783d6ca85e93b6dab17143b0d76893eece0"}
 
         ;; Draft pin for the shared transition API. Use its Clojars release
         ;; before publishing Skuld so Maven consumers receive the dependency.
         org.replikativ/kontor {:git/url "https://github.com/replikativ/kontor.git"
-                               :git/sha "13de378390923b830f3f463d331fd1b2736a8f0d"}
+                               :git/sha "13de378390923b830f3f463d331fd1b2736a8f0d"
+                               :exclusions [org.replikativ/datahike]}
 
         ;; Registration needs `parse`'s 2-arity `:implicit-rules?` option, so a
         ;; query can call the rules it declared without binding `%` itself.

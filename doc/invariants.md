@@ -11,14 +11,14 @@ that guards it.
 In the draft, run `clojure -X:deps prep` once to compile the pinned Datahike
 dependency. Install `skuld.guard/schema` at genesis. An account can register
 one active guard on an existing attribute in its identity namespace.
-Sign the following registration with `skuld.guard/registration-digest` and
-submit it in a `:registration` envelope. For example, protect the value 7
+Use `(skuld.client/sign-guard signer chain nonce registration)` to build the
+signed envelope, then submit it like an ordinary write. For example, protect the value 7
 from being removed by any operation, including a map replacement:
 
 ```clojure
 {:guards (keyword sender "level")
  :reads []
- :query '[:find ?entity :in $ $delta
+ :query '[:find ?entity :in $before $after $delta
           :where [$delta ?entity _ ?value :retracted]
                  [(= ?value 7)]]}
 ```
@@ -31,7 +31,8 @@ their guard budget is zero. A redundant assertion produces no change row.
 | Input or outcome | Contract semantics |
 | --- | --- |
 | `$delta` | Resolved changes of the guarded attribute. Rows are `[entity attribute value :added]` or `[entity attribute value :retracted]`. Both sides of a cardinality-one replacement are visible. |
-| `$` | Candidate post-state after applying the stamped user forms and before charging the account. Indexed reads are restricted to declared attributes in identity-owned namespaces, including those of other accounts. |
+| `$before` | Database immediately before this envelope. Both snapshot sources use the same declared read attributes. |
+| `$after` | Candidate post-state after applying the stamped user forms and before charging the account. Indexed reads are restricted to declared attributes in identity-owned namespaces, including those of other accounts. |
 | Result | Any result row refuses the business writes. Empty results allow later checks to continue. Guard bindings are read from pre-state; an installation in an earlier envelope of the same block is already effective. |
 | Ordering | Sort guards by attribute, then change rows within a guard by entity ID, operation keyword and value. Every triggered guard draws from the same signed budget. Evaluation stops on the first refusal. |
 | Limits | At most 512 fuel per transaction, eight declared read attributes and 32 changes per triggered attribute. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
@@ -40,8 +41,28 @@ their guard budget is zero. A redundant assertion produces no change row.
 Signed fuel measures the contract query. Skuld applies a separate
 [transaction preparation limit](transactions.md#transaction-preparation-limit)
 while Datahike builds the candidate report before guard dispatch. The current
-profile exposes the candidate post-state and the per-attribute changes;
-trusted Kontor invariants have the separate four-source interface below.
+profile exposes both snapshots from the same speculative transaction report
+and the resolved changes for the triggering attribute. Trusted Kontor
+invariants have the four-source interface described below.
+
+For example, to reject a new price on a booking that was already confirmed,
+install this guard on the price attribute. Here `price` and `status` are the
+actual namespaced attribute keywords.
+
+```clojure
+{:guards price
+ :reads [status]
+ :query (conj '[:find ?booking :in $before $after $delta
+                :where [$delta ?booking _ _ :added]]
+              ['$before '?booking status :confirmed])}
+```
+
+If one envelope sets the booking back to draft and changes its price, the
+guard sees the earlier confirmation and refuses both writes. A rule that
+also forbids removing the price should match the operation with a wildcard.
+A status-only update does not trigger a price guard. To enforce a constraint
+whenever either attribute changes, install guards on both attributes with
+their respective owners' authorization.
 
 ## Sharing a row across accounts
 
@@ -57,9 +78,9 @@ are the identity-derived namespace strings.
 (def capacity-guard
   {:guards requested
    :reads [capacity]
-   :query (conj '[:find ?show :in $ $delta
+   :query (conj '[:find ?show :in $before $after $delta
                   :where [$delta ?show _ ?qty :added]]
-                ['?show capacity '?limit]
+                ['$after '?show capacity '?limit]
                 '[(> ?qty ?limit)])})
 ```
 
