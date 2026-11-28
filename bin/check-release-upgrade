@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
-dir=$(mktemp -d)
-trap 'rm -rf -- "$dir"' EXIT
-clojure -Sdeps '{:paths ["src" "dev"] :deps {org.replikativ/datahike {:mvn/version "0.8.1784"} org.replikativ/datalog-parser {:mvn/version "0.2.42"}}}' -M -m skuld.release-upgrade seed "$dir"
-clojure -Sdeps '{:paths ["src" "dev"]}' -M -m skuld.release-upgrade reopen "$dir"

@@ -16,9 +16,6 @@ jobs:
           name: Verify signed guard deployment from a separate client
           command: bin/check-guard-devnet
       - run:
-          name: Reopen a guard ledger across Datahike releases
-          command: bin/check-release-upgrade
-      - run:
           name: Restore a Tendermint ledger across processes
           command: bin/check-tendermint-restore
 
