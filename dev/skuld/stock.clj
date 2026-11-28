@@ -11,7 +11,7 @@
             [hasch.core :as hasch]
             [urd.crypto :as crypto]))
 
-(def program {:language :skuld/stock-transfer-v2 :meter contract/version :reads []
+(def program {:language :skuld/stock-transfer :meter contract/version :reads []
               :query '[:find ?sku (sum ?quantity) :with ?leg :in $ $delta
                        :where [$delta ?leg ?sku ?site ?quantity]]
               :accept :every-sum-zero})
@@ -26,7 +26,7 @@
              (and [?account :invariant.stock/account-key ?key]
                   [?account :invariant.stock/account-commodity ?actual]
                   [(not= ?actual ?posted)]))])
-(def match-program {:language :skuld/posting-guard-v2 :meter contract/version
+(def match-program {:language :skuld/posting-guard :meter contract/version
                     :reads [:invariant.stock/account-key :invariant.stock/account-commodity]
                     :query commodity-match-query :accept :no-violations})
 
@@ -70,15 +70,15 @@
   (and (map? code) (= 5 (count code))
        (= #{:language :meter :reads :query :accept} (set (keys code)))
        (or (= contract/version meter)
-           (and (= :skuld/posting-guard-v2 language) (= contract/version-2 meter)))
+           (and (= :skuld/posting-guard language) (= contract/version-2 meter)))
        (vector? reads) (<= (count reads) 2)
        (every? readable-stock-attrs reads) (= (count reads) (count (set reads)))
-       (or (and (= :skuld/posting-guard-v2 language) (= :no-violations accept))
-           (and (= :skuld/stock-transfer-v2 language) (= :every-sum-zero accept)))
+       (or (and (= :skuld/posting-guard language) (= :no-violations accept))
+           (and (= :skuld/stock-transfer language) (= :every-sum-zero accept)))
        (try (contract/check-form! query) true (catch Exception _ false))))
 
 (defn admit-posting-program [code]
-  (when-not (and (bounded-publication? code) (= :skuld/posting-guard-v2 (:language code)))
+  (when-not (and (bounded-publication? code) (= :skuld/posting-guard (:language code)))
     (throw (ex-info "Unsupported posting program declaration" {:error :contract/unsupported})))
   (contract/admit (:meter code) (:query code) (set (:reads code)) 3 (into {} (map (juxt :db/ident identity)) schema)))
 

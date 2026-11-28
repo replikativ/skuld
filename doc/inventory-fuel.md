@@ -14,8 +14,8 @@ clojure -Sdeps '{:paths ["src" "dev" "test-stock"]}' \
 | Registration | Query and result | Evaluation context |
 | --- | --- | --- |
 | Signed value guard v1 | A scalar find on `?value` with one of `< <= = >= >` and one signed integer bound | Newly asserted values of the guarded attribute. The host stores the operator and bound. |
-| Stock transfer v2 | The fixed grouped sum shown below, with one conserved total per commodity | Four columns per proposed leg. The host checks conservation and resulting balances. |
-| Posting guard v2 | A publisher-supplied relation query under the signed contract-v1 or contract-v2 meter. Any result row refuses the posting. | Three columns per posting: leg index, account key and posted commodity. Reads must be declared and are limited to account key and account commodity. |
+| Stock transfer | The fixed grouped sum shown below, with one conserved total per commodity | Four columns per proposed leg. The host checks conservation and resulting balances. |
+| Posting guard | A publisher-supplied relation query under the signed contract-v1 or contract-v2 meter. Any result row refuses the posting. | Three columns per posting: leg index, account key and posted commodity. Reads must be declared and are limited to account key and account commodity. |
 | Trusted genesis invariant | Kontor-compatible four-source transition query | Genesis configuration supplies the code. This evaluator has a separate trust and accounting model. |
 
 The experimental posting guard is the extensible metered entry point.
@@ -110,7 +110,7 @@ refused executions settle the actual fuel and consume the authenticated nonce.
 For example, a publisher can forbid nuts without reading any ledger attribute:
 
 ```clojure
-{:language :skuld/posting-guard-v2
+{:language :skuld/posting-guard
  :meter :datahike/contract-v1
  :reads []
  :query '[:find ?leg :in $ $delta
@@ -141,7 +141,7 @@ negation and indexed joins. The validator drill obtains these receipts:
 | Unknown account | 7 | 1,007 |
 
 A second publisher-defined query reads 40 account candidates, projects one
-violating leg, and consumes 212 units. This v2 fixture computes two
+violating leg, and consumes 212 units. This contract-v2 meter fixture computes two
 neighboring leg numbers in separate branches and selects the greater one.
 Its receipt includes two branch, two function and two union events. Repeating it with 100 units stops
 during the join. Both refusals preserve the journal. Four validators and
