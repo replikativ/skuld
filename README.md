@@ -109,8 +109,7 @@ Clojure project, add a checkout of this branch to `deps.edn`:
 {:deps {org.replikativ/skuld {:local/root "../skuld"}}}
 ```
 
-Run `clojure -X:deps prep` once for the pinned Datahike dependency.
-A packaged beta requires releases of the Datahike contract and Kontor transition APIs.
+Skuld uses the metered contract API from Datahike 0.8.1961 and the transition API from Kontor 0.1.42.
 
 ```clojure
 (require '[skuld.client :as client])
@@ -131,7 +130,7 @@ certificate verification.
 
 ## Try a signed contract locally
 
-Run `clojure -X:deps prep` once, then `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
+Run `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
 identity, funds its account at local genesis, and submits a signed deployment,
 two assertions, a retraction and a replay. Four Tendermint validators execute the batch on
 independent databases. The client verifies the quorum certificate for every
@@ -144,7 +143,6 @@ The [metered inventory experiment](doc/inventory-fuel.md) shows how to publish a
 ## Running the tests
 
 ```
-clojure -X:deps prep
 clj -M:test
 ```
 

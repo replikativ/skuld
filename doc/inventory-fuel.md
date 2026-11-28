@@ -1,7 +1,6 @@
 # Metered inventory transfers
 
-Prepare the pinned Datahike checkout with `clojure -X:deps prep`, then run
-`bin/check-stock-fuel` to verify the signed inventory history.
+Run `bin/check-stock-fuel` to verify the signed inventory history.
 
 Run the focused admission and capacity tests from the same checkout:
 

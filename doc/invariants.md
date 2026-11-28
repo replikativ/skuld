@@ -8,8 +8,7 @@ that guards it.
 
 ## Metered guards on signed Datahike transactions
 
-In the draft, run `clojure -X:deps prep` once to compile the pinned Datahike
-dependency. Install `skuld.guard/schema` at genesis. An account can install a guard directly on an existing attribute in its identity namespace, or attach a published revision as described below.
+Install `skuld.guard/schema` at genesis. An account can install a guard directly on an existing attribute in its identity namespace, or attach a published revision as described below.
 Use `(skuld.client/sign-guard signer chain nonce registration)` to build the
 signed envelope, then submit it like an ordinary write. For example, protect the value 7
 from being removed by any operation, including a map replacement:

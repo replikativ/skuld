@@ -9,7 +9,6 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
-      - run: clojure -X:deps prep
       - run:
           name: Run the ledger suite
           command: clojure -M:test
