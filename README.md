@@ -1,5 +1,12 @@
 # skuld
 
+<p align="center">
+<a href="https://clojurians.slack.com/archives/CB7GJAN0L"><img alt="Clojurians Slack" src="https://badgen.net/badge/-/slack?icon=slack&label"/></a>
+<a href="https://clojars.org/org.replikativ/skuld"><img alt="Latest Clojars release" src="https://img.shields.io/clojars/v/org.replikativ/skuld.svg"/></a>
+<a href="https://circleci.com/gh/replikativ/skuld"><img alt="CircleCI build" src="https://circleci.com/gh/replikativ/skuld.svg?style=shield"/></a>
+<a href="https://github.com/replikativ/skuld/tree/main"><img alt="Last commit on main" src="https://img.shields.io/github/last-commit/replikativ/skuld/main"/></a>
+</p>
+
 A permissionless ledger on [urd](https://github.com/replikativ/urd), where the
 database is [datahike](https://github.com/replikativ/datahike) and the smart
 contracts are Datalog.
@@ -10,9 +17,25 @@ has become; skuld is what is owed. Both meanings are the subject matter: a
 ledger is obligations, and its contracts are invariants — statements of what
 should hold.*
 
-> **Status: pre-release, unaudited, no network.** The consensus layer is
-> reasonably settled; this is not. See **Known incomplete** below for what is
-> missing rather than merely untested.
+> **Status** — Skuld is an experimental, unaudited library. There is no public network. See [known limitations](#known-incomplete).
+
+## Install
+
+Add the [Clojars release](https://clojars.org/org.replikativ/skuld) to your application’s `deps.edn`:
+
+```clojure
+{:deps {org.replikativ/skuld {:mvn/version "0.1.19"}}}
+```
+
+Start `clojure -M` in your application and create a signer:
+
+```clojure
+(require '[skuld.client :as client])
+
+(def identity-record (client/new-identity))
+(def signer (client/signer identity-record))
+(:ns signer) ; the account namespace
+```
 
 ## What it is
 
@@ -100,28 +123,11 @@ Each corresponds to a bug this codebase actually shipped and fixed.
   block, and why a violation halts the node
 - [Writing a client](doc/interop/README.md) — in Python, sharing no code
 
-## Setting up
+## Signing a contract
 
-To review the current guard language and signing SDK, clone the repository and run the ticket example from `main`.
-
-```sh
-git clone https://github.com/replikativ/skuld.git
-cd skuld/examples/tickets
-clojure -M -m tickets
-```
-
-To use the same checkout from a sibling Clojure project, add it to your `deps.edn`:
+With the signer above and a funded account, read the next nonce from the finalized ledger before signing a guard.
 
 ```clojure
-{:deps {org.replikativ/skuld {:local/root "../skuld"}}}
-```
-
-Skuld uses the metered contract API from Datahike 0.8.1961 and the transition API from Kontor 0.1.42.
-
-```clojure
-(require '[skuld.client :as client])
-(def identity-record (client/new-identity))
-(def signer (client/signer identity-record))
 ;; After genesis funds this identity and installs the business attributes:
 (def nonce (:next-nonce (client/account-state db (:ns signer))))
 (def deployment (client/sign-guard signer chain nonce registration))
@@ -135,9 +141,19 @@ The signer contains the operational key. Keep the identity's rotation key and
 revocation secret offline. The local devnet below demonstrates transport and
 certificate verification.
 
-## Try a signed contract locally
+## Run the examples
 
-Run `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
+The ticket example uses the released library. Copy [tickets.clj](examples/tickets/tickets.clj) into your application's `src` directory and run:
+
+```sh
+clojure -M -m tickets
+```
+
+For development against a Skuld checkout, run `clojure -M:dev -m tickets` from `examples/tickets`. The `:dev` alias selects the repository sources.
+
+### Try a signed contract over WebSockets
+
+Run `bin/check-guard-devnet` from the Skuld repository root. A client JVM creates a signing
 identity, funds its account at local genesis, and submits a signed deployment,
 two assertions, a retraction and a replay. Four Tendermint validators execute the batch on
 independent databases. The client verifies the quorum certificate for every
@@ -183,6 +199,7 @@ operator incentives work. Skuld has no live consensus-switch operation.
 
 ## Tendermint integration
 
+The validator-join workflow landed on `main` after the 0.1.19 release.
 A new operator can fund a fresh identity, register its own consensus key, and
 enter the Tendermint committee through stake. Run `bin/check-validator-join`
 to see four incumbents admit a fifth validator whose vote is required for the
