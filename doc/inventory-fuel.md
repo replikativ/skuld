@@ -91,7 +91,7 @@ for the experiment to stop accepting inventory as its journal grows.
 | Owner, publisher and operator identity references | 64 lowercase hex characters |
 | Program digest on install | 128 lowercase hex characters |
 | Stored movement or posting journal | 8,192 UTF-8 bytes of printed EDN |
-| Devnet submission | Up to eight envelopes and 32,768 UTF-8 bytes of EDN |
+| Devnet submission | Up to eight envelopes and 32,768 ASCII bytes of base64-encoded CBOR |
 
 At maximum input, a transfer consumes 96 units. A commodity check with 32 typed
 matching typed accounts under the supplied commodity guard consumes 448 units. Each also pays the 1,000-unit base fee. Registry reads, signature

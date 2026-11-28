@@ -1,6 +1,6 @@
 (ns skuld.stock-devnet
-  (:require [clojure.core.async :refer [<!!]]
-            [clojure.edn :as edn]
+  (:require [clojure.java.io :as io]
+            [clojure.core.async :refer [<!!]]
             [datahike.api :as d]
             [datahike.experimental.contract :as contract]
             [org.replikativ.geheimnis.sign :as sign]
@@ -53,20 +53,19 @@
   (create-ledger genesis (ledger-config nil nil)))
 
 (defn valid-batch? [genesis chain body]
-  (and (stock/bounded-text? body 32768)
-       (try
-         (let [batch (edn/read-string body)
-               senders (set (map authz/namespace-for (vals genesis)))]
-           (and (vector? batch) (<= (count batch) 8)
-                (every? (fn [env]
-                          (and (= #{:chain :sender :public-key :signature :nonce :application} (set (keys env)))
-                               (= chain (:chain env)) (senders (:sender env)) (pos-int? (:nonce env))
-                               (= 32 (count (crypto/base64->bytes (:public-key env))))
-                               (string? (:signature env)) (stock/valid-command? (:application env)))) batch)))
-         (catch Exception _ false))))
+  (try
+    (let [batch (net/parse-batch body 32768 8)
+          senders (set (map authz/namespace-for (vals genesis)))]
+      (and (vector? batch) (<= (count batch) 8)
+           (every? (fn [env]
+                     (and (= #{:chain :sender :public-key :signature :nonce :application} (set (keys env)))
+                          (= chain (:chain env)) (senders (:sender env)) (pos-int? (:nonce env))
+                          (= 32 (count (crypto/base64->bytes (:public-key env))))
+                          (string? (:signature env)) (stock/valid-command? (:application env)))) batch)))
+    (catch Exception _ false)))
 
 (defn apply-value! [db chain {:keys [batch height]}]
-  (let [txs (mapv #(update % :public-key crypto/base64->bytes) (edn/read-string batch))
+  (let [txs (mapv #(update % :public-key crypto/base64->bytes) (net/parse-batch batch 32768 8))
         block {:height (inc height) :time (* 1000 (inc height)) :commit {} :txs txs}]
     (mapv #(select-keys % [:ok? :contract :reason :clause :fuel :events :fee])
           (:results (block/apply-block db {:chain chain :admit-application stock/admit} block)))))
@@ -159,7 +158,7 @@
           (first (d/datoms @db :avet :invariant.stock/account-key "fasteners"))
           (stock/fetch @db :invariant.stock/account-key "fasteners")
           (snapshot db genesis)))
-      (let [submitted (into {} (for [n (range 1 18)] [n (net/receive! dir (str "request-" n))]))
+      (let [submitted (into {} (for [n (range 1 18)] [n (net/read-request (io/file dir (str "request-" n)) 32768)]))
             {:keys [history]} (net/receive! dir "receipt-17")
             evaluate (fn [c chain proposal]
                        (let [out (apply-value! c chain proposal) n (:request proposal)]
@@ -197,7 +196,7 @@
     (net/receive! dir "committee")
     (doseq [[idx batch] (map-indexed vector (trial keys chain))]
       (let [n (inc idx)]
-        (net/publish! dir (str "request-" n) (pr-str batch))
+        (net/publish-text! dir (str "request-" n) (net/encode-batch batch))
         (let [{:keys [results]} (net/receive! dir (str "receipt-" n))]
           (check-outcomes! n results)
           (println "Request" n results))))
@@ -208,7 +207,7 @@
   (case role
     "client" (client! dir)
     "replay" (replay! dir false (some-> fanout parse-long))
-    "validators" (net/run-validators! dir {:open-ledger open-ledger :demo-batch? valid-batch?
-                                          :apply-value! apply-value! :state snapshot}))
+    "validators" (net/run-validators! dir {:open-ledger open-ledger :demo-batch? valid-batch? :batch-limit 32768
+                                           :apply-value! apply-value! :state snapshot}))
   (shutdown-agents)
   (System/exit 0))

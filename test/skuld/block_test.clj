@@ -5,6 +5,8 @@
             [datahike.api :as d]
             [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
+            [urd.wire :as cbor]
+            [skuld.wire :as wire]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
             [skuld.ident :as ident]
@@ -176,3 +178,53 @@
 
       (testing "and the nonce is still spent, or the refusal is a free retry"
         (is (= 1 (:nonce (account/account @c (hex alice)))))))))
+
+(deftest signed-ordinary-operation-profile
+  (let [alice (kp)
+        c (node alice (kp))
+        note (keyword (hex alice) "note")
+        submit (fn [nonce ops]
+                 (let [frame (cbor/signing-bytes (envelope alice nonce ops))]
+                   (first (:results (block/apply-block c policy
+                                                       {:height nonce :time nonce :commit {} :txs [frame]})))))
+        find-note #(d/q [:find '?e '. :where ['?e note %]] @c)]
+    (try
+      (is (:ok? (submit 1 [{:db/id "a" note "first"}])))
+      (let [e (find-note "first")]
+        (doseq [[nonce op] [[2 [:db/add e note "second"]]
+                            [3 [:db/retract e note "second"]]
+                            [4 [:db/add e note "third"]]
+                            [5 [:db.fn/retractAttribute e note]]
+                            [6 [:db/add e note "fourth"]]
+                            [7 [:db/retract e note]]
+                            [8 [:db/add e note "fifth"]]
+                            [9 [:db/retractEntity e]]]]
+          (is (:ok? (submit nonce [op])) (str op)))
+        (is (nil? (find-note "fifth"))))
+      (is (:ok? (submit 10 [{:db/id "b" note "last"}])))
+      (is (:ok? (submit 11 [[:db.fn/retractEntity (find-note "last")]])))
+      (let [before (:balance (account/account @c (hex alice)))
+            forms [[[:db.fn/cas 1 note "old" "new"]]
+                   [{:db/id "x" :db/ensure :spec/sample}]
+                   [{:db/id "x" note {:db/index true}}]
+                   [[:db/add "x" :db/ident :sample/id]]
+                   [[:sample/custom "x"]]
+                   [[:db/add "x" note "extra" 10]]]
+            receipts (mapv submit (range 12 18) forms)]
+        (is (= (repeat 6 :unsupported-transaction) (map :reason receipts)))
+        (is (= [17 (- before (reduce + (map :fee receipts)))]
+               ((juxt :nonce :balance) (account/account @c (hex alice))))))
+      (let [env (envelope alice 18 [{:db/id "c" note "accepted"}])
+            ;; The signature covers a CBOR array in both cases.
+            list-env (update env :tx-data #(apply list %))
+            frames [(byte-array (inc wire/max-envelope-bytes)) (byte-array 0)
+                    (byte-array [0 0]) (cbor/signing-bytes [])
+                    (envelope alice 18 [(byte-array (- wire/max-envelope-bytes 16))])
+                    list-env]
+            results (:results (block/apply-block c policy
+                                                 {:height 18 :time 18 :commit {} :txs frames}))]
+        (is (= [:wire-limit :invalid-envelope :invalid-envelope :invalid-envelope :wire-limit nil]
+               (mapv :reason results)))
+        (is (every? zero? (map :fee (butlast results))))
+        (is (some? (find-note "accepted"))))
+      (finally (d/release c)))))

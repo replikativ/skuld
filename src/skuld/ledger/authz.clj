@@ -109,6 +109,7 @@
             [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
             [skuld.ledger.cost :as cost]
+            [skuld.wire :as envelope-wire]
             [urd.wire :as wire]))
 
 (def key-namespace-length
@@ -276,37 +277,29 @@
   ([chain sender nonce tx-data fuel]
    (wire/signing-bytes {:chain chain :sender sender :nonce nonce :tx-data tx-data :fuel fuel})))
 
-(defn verified-author?
-  "Does `signature` prove `public-key` authored this transaction?
-
-  Returns a CHANNEL of a boolean, because Ed25519 verification is
-  channel-returning on both platforms -- ClojureScript's Web Crypto is
-  promise-based, and geheimnis gives the JVM the same contract so one
-  implementation serves both. This is the same reason `urd.consensus.auth`
-  lives at the network edge and not inside a `step`.
-
-  `true?` and not truthiness: geheimnis puts an ExceptionInfo ON the channel
-  for a malformed key or signature rather than throwing, and an exception
-  object is truthy. Taking the obvious `(when (<! ...))` here would admit
-  every malformed signature -- the exact bypass `urd.consensus.auth/try-verify`
-  documents having found."
+(defn verify-payload
+  "Return the decoded signed payload or a stable refusal on a channel."
   [{:keys [chain sender public-key signature nonce tx-data fuel] :as envelope}]
-  (go (try
-        ;; `sender` is passed in, NOT derived from the public key. Deriving it
-        ;; here was correct only while identity WAS the key; now a namespace is
-        ;; the hash of a genesis record and one genesis may authorise several
-        ;; operational keys, so the digest must cover the namespace the client
-        ;; actually signed for. Recomputing it from the key silently produced a
-        ;; different digest and every signature read as invalid.
-        ;;
-        ;; The caller has already checked that this key is authorised for this
-        ;; sender; this only asks whether the holder of the key signed.
-        (true? (<! (sign/verify public-key
-                                (if (contains? envelope :fuel)
-                                  (tx-digest chain sender nonce tx-data fuel)
-                                  (tx-digest chain sender nonce tx-data))
-                                (crypto/base64->bytes signature))))
-        (catch Exception _ false))))
+  (go
+    (try
+      (let [payload (if (contains? envelope :fuel)
+                      (tx-digest chain sender nonce tx-data fuel)
+                      (tx-digest chain sender nonce tx-data))]
+        (cond
+          (> (alength ^bytes payload) envelope-wire/max-envelope-bytes)
+          {:reason :wire-limit}
+
+          (and (string? signature) (<= (count signature) 88)
+               (true? (<! (sign/verify public-key payload (crypto/base64->bytes signature)))))
+          {:payload (envelope-wire/decode-frame payload envelope-wire/max-envelope-bytes)}
+
+          :else {:reason :bad-signature}))
+      (catch Exception _ {:reason :bad-signature}))))
+
+(defn verified-author?
+  "Verify the ordinary transaction signature. Returns a channel of boolean."
+  [envelope]
+  (go (some? (:payload (<! (verify-payload envelope))))))
 
 (defn admit
   "Decide whether to accept a signed transaction, and at what price.

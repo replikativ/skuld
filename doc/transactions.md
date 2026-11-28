@@ -16,6 +16,45 @@ When the envelope includes `:fuel`, the signed map includes its exact value,
 including an explicit zero. The verifier checks the public key against the
 account's registered genesis. See the [wire format](interop/README.md).
 
+## Ordinary signed writes
+
+`:tx-data` is an ordered vector. Each element is an entity map or one of
+the following operation vectors. Datahike resolves entity IDs, tempids and
+lookup refs against the candidate database.
+
+| Form | Effect |
+|---|---|
+| `{:db/id e :app/name "Ada"}` | Expand an entity map into assertions. Nested ref maps, reverse refs and cardinality-many collections follow the installed Datahike schema. |
+| `[:db/add e a v]` | Assert one value. A cardinality-one replacement also retracts the previous value. |
+| `[:db/retract e a v]` | Retract the matching value, if present. |
+| `[:db/retract e a]` | Retract all values of the attribute. |
+| `[:db.fn/retractAttribute e a]` | Retract all values, recursively retracting components where applicable. |
+| `[:db/retractEntity e]` or `[:db.fn/retractEntity e]` | Retract the entity, incoming references and component descendants. |
+
+Attribute positions take keywords. `:db/id` identifies an entity in a map.
+The two permitted Datahike metadata attributes are `:db.valid/from` and
+`:db.valid/to`, which support Kontor's valid-time posting metadata. Other
+`db` and `db.*` attributes, explicit transaction IDs on operation vectors,
+CAS, purge, entity predicates and transaction-function calls fall outside this
+profile. Nested maps follow the same attribute rule. Datahike validates values
+against the installed schema. Ownership and invariants still check the resolved
+changes, including implicit retractions.
+
+## Envelope bytes
+
+Clients can encode the complete signed envelope with `skuld.wire/encode-envelope` and put the resulting byte array in the block's `:txs` vector.
+The envelope uses Boring's archival CBOR profile so Datalog lists and typed
+values survive transport. The signing bytes for ordinary writes still use
+Urd's canonical CBOR profile. Validators decode those verified bytes for
+ordinary settlement. Thus a list and a vector that sign as the same CBOR array
+have the same ledger meaning. In-process callers can supply decoded maps.
+A binary frame contains exactly one CBOR map. Validators enforce **1 MiB**
+before envelope decoding and also limit the ordinary signing payload to 1 MiB. On a stream that
+contains one request and ends at the frame boundary, use
+`(skuld.wire/read-frame stream skuld.wire/max-envelope-bytes)`. It reads at
+most one extra byte to detect overflow. Transports with a length prefix
+should check the declared size before allocating the frame.
+
 ## The admission pipeline
 
 ```
@@ -52,7 +91,10 @@ accounting entries for trusted invariants and storage checks.
 |---|---|---|
 | `:wrong-chain` | signed for another chain | 0 |
 | `:invalid-fuel` | signed guard allowance outside its permitted range | 0 |
-| `:input-limit` | input tree exceeds the node or depth limit | 0 |
+| `:wire-limit` | encoded envelope exceeds 1 MiB | 0 |
+| `:invalid-envelope` | invalid CBOR envelope, non-map, or trailing item | 0 |
+| `:unsupported-transaction` | authenticated write contains a form outside the ordinary profile | base |
+| `:input-limit` | decoded transaction exceeds its node, depth or scalar budget | 0 |
 | `:unknown-sender` | no genesis registered for that namespace | 0 |
 | `:sender-key-mismatch` | genesis does not hash to `:sender`, or does not authorise this key | 0 |
 | `:bad-signature` | Ed25519 verification failed | 0 |
@@ -126,8 +168,11 @@ Before signature verification or ownership stamping, the ordinary-write admissio
 path accepts at most 65,536 input nodes and 64 nesting levels. The outer
 transaction collection is one node at depth zero. Each collection, scalar, map
 key and map value is visited once per occurrence. Exceeding either limit gives
-`:input-limit`, with zero fee and the nonce still available. These are structural
-limits on decoded data. A long string or byte array is one scalar.
+`:input-limit`, with zero fee and the nonce still available. The decoded transaction also has a combined 1 MiB scalar budget. Strings,
+keywords and symbols count by their UTF-8 spelling, and byte arrays by their
+length. Arbitrary-precision integers and decimal coefficients count by their
+signed integer width, and ratios count both integers. Fixed-width values are
+covered by the node limit.
 
 The ledger gives Datahike 65,536 logical expansion units to prepare one
 ordinary signed write for pricing. Each form dispatched by the transactor

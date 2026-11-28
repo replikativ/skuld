@@ -51,7 +51,8 @@
             [skuld.boundary :as boundary]
             [skuld.deploy :as deploy]
             [skuld.conservation :as conservation]
-            [skuld.staking :as staking]))
+            [skuld.staking :as staking]
+            [skuld.wire :as wire]))
 
 (def default-epoch-length
   "Blocks per epoch: how long a validator set stays put.
@@ -439,8 +440,13 @@
         intents (volatile! [])
         results
         (doall
-         (for [env txs]
-           (let [r (cond
+         (for [frame txs]
+           (let [[env refusal] (cond
+                                 (map? frame) [frame nil]
+                                 (bytes? frame) (wire/decode-envelope frame)
+                                 :else [nil :invalid-envelope])
+                 r (cond
+                     refusal {:ok? false :reason refusal :fee 0 :apply []}
                      (> (count (select-keys env [:registration :tx-data :application])) 1)
                      {:ok? false :reason :ambiguous-envelope :fee 0 :apply []}
                      (contains? env :application)

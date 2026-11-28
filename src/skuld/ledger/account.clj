@@ -46,7 +46,8 @@
             [datahike.api :as d]
             [skuld.ledger.cost :as cost]
             [skuld.guard :as guard]
-            [skuld.ledger.ownership :as own]))
+            [skuld.ledger.ownership :as own]
+            [skuld.transaction :as transaction]))
 
 (def key-attr
   "A key's hex. `:db.unique/identity`, so the account entity is the key
@@ -259,6 +260,11 @@
 
       (< balance base)
       {:ok? false :reason :cannot-pay-base-fee :fee 0 :apply []}
+
+      (not (transaction/ordinary-forms? tx-data))
+      {:ok? false :reason :unsupported-transaction :fee base
+       :apply (charge-tx-data db {:from-eid eid :from-balance balance
+                                  :from-nonce (:nonce acct) :fee base})}
 
       :else
       (let [stamped (own/stamp db eid tx-data)

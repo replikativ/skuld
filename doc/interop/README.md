@@ -39,6 +39,14 @@ For a metered ordinary transaction, also include the integer `:fuel` in the
 canonical CBOR map before signing. Its range is 0 through 512. Omitting it
 preserves the original signing bytes and supplies a zero contract budget.
 
+## Submitting the envelope
+
+Add the raw public key in `:public-key` and the base64url-encoded signature in
+`:signature` to the signed fields. A block accepts the complete CBOR map as
+one byte frame. The maximum is 1 MiB. Signing covers only the fields described
+above. For the accepted operations, fee and nonce behavior, and the distinction
+between signing bytes and transport bytes, see [transactions](../transactions.md).
+
 ## Three things to get right
 
 **Keywords are CBOR tag 39.** A Clojure keyword rides as the registered

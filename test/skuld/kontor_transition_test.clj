@@ -11,7 +11,8 @@
             [skuld.ident :as ident]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
-            [urd.crypto :as crypto]))
+            [urd.crypto :as crypto]
+            [skuld.wire :as wire]))
 
 (deftest prepared-kontor-posting-on-the-signed-block-path
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
@@ -37,7 +38,7 @@
                        env {:chain chain :sender sender :public-key public :nonce nonce
                             :signature (crypto/bytes->base64 sig) :tx-data ops}]
                    (first (:results (block/apply-block c {:chain chain}
-                                                       {:height nonce :time nonce :commit {} :txs [env]})))))
+                                                       {:height nonce :time nonce :commit {} :txs [(wire/encode-envelope env)]})))))
         good (forms "INV-1" "active")
         attrs (into #{:kontor.account/path :kontor.account/active :kontor.commodity/symbol :kontor.journal/code}
                     (mapcat keys good))]

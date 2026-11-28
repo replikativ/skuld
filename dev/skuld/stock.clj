@@ -6,6 +6,7 @@
             [datahike.experimental.contract :as contract]
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.ledger.account :as account]
+            [skuld.wire :as wire]
             [skuld.ledger.authz :as authz]
             [hasch.core :as hasch]
             [urd.crypto :as crypto]))
@@ -41,12 +42,6 @@
 (def max-fuel 512)
 (def max-key-bytes 64)
 (def max-journal-bytes 8192)
-
-(defn bounded-text? [value limit]
-  (and (string? value) (<= 1 (count value) limit)
-       (let [charset java.nio.charset.StandardCharsets/UTF_8]
-         (and (.canEncode (.newEncoder charset) ^String value)
-              (<= (alength (.getBytes ^String value charset)) limit)))))
 
 (defn- identity-key? [value]
   (and (string? value) (= 64 (count value)) (re-matches #"[0-9a-f]{64}" value)))
@@ -111,9 +106,9 @@
                (identity-key? (:resource cmd)) (nat-int? fuel) (<= fuel max-fuel)
                (vector? (:postings cmd)) (<= 1 (count (:postings cmd)) max-legs)
                (every? (fn [p] (and (vector? p) (= 2 (count p))
-                                    (bounded-text? (first p) max-key-bytes)
+                                    (wire/bounded-text? (first p) max-key-bytes)
                                     (commodities (second p)))) (:postings cmd))
-               (bounded-text? (pr-str (:postings cmd)) max-journal-bytes))
+               (wire/bounded-text? (pr-str (:postings cmd)) max-journal-bytes))
     :transfer (and (= #{:op :resource :legs :fuel} (set (keys cmd)))
                    (identity-key? (:resource cmd)) (nat-int? fuel) (<= fuel max-fuel)
                    (vector? legs) (<= 2 (count legs) max-legs)
@@ -122,7 +117,7 @@
                                   (let [[sku site q] leg]
                                     (and (commodities sku) (locations site) (int? q)
                                          (<= -1000000000 q 1000000000) (not (zero? q)))))) legs)
-                   (bounded-text? (pr-str legs) max-journal-bytes))
+                   (wire/bounded-text? (pr-str legs) max-journal-bytes))
     false))
 
 (defn- transfer [db sender {:keys [resource legs fuel]}]

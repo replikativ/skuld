@@ -7,6 +7,7 @@
             [datahike.api :as d]
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
+            [skuld.wire :as wire]
             [skuld.guard :as guard]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
@@ -16,7 +17,8 @@
             [urd.consensus.attest :as attest]
             [urd.consensus.auth :as auth]
             [urd.consensus.validator :as validator]
-            [urd.crypto :as crypto])
+            [urd.crypto :as crypto]
+            [urd.wire :as cbor])
   (:import [java.nio.file Files StandardCopyOption]
            [java.net ServerSocket]))
 
@@ -30,11 +32,37 @@
                   (Thread/sleep 50)
                   (recur))))))
 
-(defn publish! [dir name value]
+(defn publish-text! [dir name text]
   (let [temp (io/file dir (str name ".tmp"))]
-    (spit temp (pr-str value))
+    (spit temp text :encoding "UTF-8")
     (Files/move (.toPath temp) (.toPath (io/file dir name))
                 (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))))
+
+(defn publish! [dir name value]
+  (publish-text! dir name (pr-str value)))
+
+(defn read-request [file limit]
+  (with-open [in (io/input-stream file)]
+    (str (.decode (.newDecoder java.nio.charset.StandardCharsets/UTF_8)
+                  (java.nio.ByteBuffer/wrap (wire/read-frame in limit))))))
+
+(defn encode-batch [envelopes]
+  (crypto/bytes->base64 (cbor/signing-bytes (mapv wire/encode-envelope envelopes))))
+
+(def empty-batch (encode-batch []))
+
+(defn parse-batch [text limit max-envelopes]
+  (when-not (wire/bounded-text? text limit)
+    (throw (ex-info "Invalid batch size or encoding" {:reason :wire-limit})))
+  (let [frames (wire/decode-frame (crypto/base64->bytes text) limit)]
+    (when-not (and (vector? frames) (<= (count frames) max-envelopes))
+      (throw (ex-info "Invalid batch" {})))
+    (mapv (fn [frame]
+            (when-not (bytes? frame) (throw (ex-info "Expected CBOR envelope" {})))
+            (let [[env reason] (wire/decode-envelope frame)]
+              (when reason (throw (ex-info "Invalid envelope" {:reason reason})))
+              env))
+          frames)))
 
 (defn receive! [dir name]
   (let [file (io/file dir name)]
@@ -78,32 +106,31 @@
 (defn demo-batch?
   "The socket adapter admits signed registrations and single long-valued level writes."
   [genesis chain body]
-  (and (string? body) (<= (count body) 16384)
-       (try
-         (let [txs (edn/read-string body)
-               sender (authz/namespace-for genesis)
-               attr (keyword sender "level")
-               common #{:sender :chain :nonce :signature :public-key}]
-           (and (vector? txs) (<= (count txs) 16)
-                (every?
-                 (fn [{:keys [registration tx-data] :as env}]
-                   (and (= sender (:sender env)) (= chain (:chain env))
-                        (pos-int? (:nonce env)) (string? (:signature env))
-                        (= 32 (count (crypto/base64->bytes (:public-key env))))
-                        (if registration
-                          (and (= (conj common :registration) (set (keys env)))
-                               (= registration (demo-registration attr)))
-                          (and (= (conj common :tx-data :fuel) (set (keys env))) (= 16 (:fuel env))
-                               (vector? tx-data) (= 1 (count tx-data))
-                               (or (= [[:db/retract [attr 7] attr 7]] tx-data)
-                                   (let [op (first tx-data)]
-                                     (and (map? op) (= #{:db/id attr} (set (keys op)))
-                                          (= "new" (:db/id op)) (int? (get op attr)))))))))
-                 txs)))
-         (catch Exception _ false))))
+  (try
+    (let [txs (parse-batch body 16384 16)
+          sender (authz/namespace-for genesis)
+          attr (keyword sender "level")
+          common #{:sender :chain :nonce :signature :public-key}]
+      (and (vector? txs) (<= (count txs) 16)
+           (every?
+            (fn [{:keys [registration tx-data] :as env}]
+              (and (= sender (:sender env)) (= chain (:chain env))
+                   (pos-int? (:nonce env)) (string? (:signature env))
+                   (= 32 (count (crypto/base64->bytes (:public-key env))))
+                   (if registration
+                     (and (= (conj common :registration) (set (keys env)))
+                          (= registration (demo-registration attr)))
+                     (and (= (conj common :tx-data :fuel) (set (keys env))) (= 16 (:fuel env))
+                          (vector? tx-data) (= 1 (count tx-data))
+                          (or (= [[:db/retract [attr 7] attr 7]] tx-data)
+                              (let [op (first tx-data)]
+                                (and (map? op) (= #{:db/id attr} (set (keys op)))
+                                     (= "new" (:db/id op)) (int? (get op attr)))))))))
+            txs)))
+    (catch Exception _ false)))
 
 (defn apply-value! [c chain {:keys [height batch]}]
-  (let [txs (mapv #(update % :public-key crypto/base64->bytes) (edn/read-string batch))
+  (let [txs (mapv #(update % :public-key crypto/base64->bytes) (parse-batch batch 16384 16))
         result (block/apply-block c {:chain chain} {:height (inc height) :time (* 1000 (inc height))
                                                     :commit {} :txs txs})]
     (mapv #(select-keys % [:ok? :reason :fee :fuel :guards]) (:results result))))
@@ -127,7 +154,7 @@
                          :votes (update-vals votes crypto/base64->bytes)})]
        (ensure! (and (= height (:height proposal)) (nat-int? round)
                      (tm/valid-content-id? proposal)
-                     (= (get submitted (:request proposal) "[]") (:batch proposal))
+                     (= (get submitted (:request proposal) empty-batch) (:batch proposal))
                      (:valid? (<!! (attest/verify-certificate certificate committee))))
                 "Invalid history, submitted batch or commit certificate")
        (apply-value! db chain proposal)))
@@ -138,13 +165,13 @@
         genesis (:genesis id)
         chain (random-uuid)
         [registration & writes] (envelopes id chain)
-        batches [(pr-str [registration]) (pr-str (vec writes))]]
+        batches [(encode-batch [registration]) (encode-batch writes)]]
     (publish! dir "genesis" {:genesis genesis :chain chain})
     (let [committee (update-vals (receive! dir "committee") crypto/base64->bytes)]
       (loop [n 1 submitted {} fees 0]
         (let [batch (nth batches (dec n))
               submitted (assoc submitted n batch)
-              _ (publish! dir (str "request-" n) batch)
+              _ (publish-text! dir (str "request-" n) batch)
               {:keys [history results ledger]} (receive! dir (str "receipt-" n))
               db (open-ledger genesis)
               fees (+ fees (reduce + (map :fee results)))]
@@ -167,7 +194,7 @@
             (recur (inc n) submitted fees)
             (publish! dir "stop" true)))))))
 
-(defn run-validators! [dir {:keys [open-ledger demo-batch? apply-value! state]}]
+(defn run-validators! [dir {:keys [open-ledger demo-batch? apply-value! state batch-limit]}]
   (let [{:keys [genesis chain]} (receive! dir "genesis")
         ids (vec (repeatedly 4 random-uuid))
         pairs (zipmap ids (repeatedly 4 #(<!! (auth/generate-keypair))))
@@ -186,18 +213,18 @@
                             {:peer-id peer :auth creds :network-type :kabel :node (tm/make)
                              :validators ids :validator-set (zipmap ids (repeat nil))
                              :valid-fn (fn [v] (and (= #{:height :request :batch :id} (set (keys v)))
-                                                     (tm/valid-content-id? v)
-                                                     (demo-batch? genesis chain (:batch v))))
+                                                    (demo-batch? genesis chain (:batch v))
+                                                    (tm/valid-content-id? v)))
                              :valid-at-height? (fn [h v]
                                                  (and (= h (:height v))
-                                                      (if (= "[]" (:batch v))
+                                                      (if (= empty-batch (:batch v))
                                                         (= 0 (:request v))
                                                         (= (:request v) (inc (get-in @outcomes [peer :proposal :request] 0))))))
                              :on-propose (fn [{:keys [height]}]
                                            (let [request @pending
                                                  ready? (and first? request
                                                              (> (:request request) (get-in @outcomes [peer :proposal :request] 0)))
-                                                 v (assoc (if ready? request {:request 0 :batch "[]"}) :height height)]
+                                                 v (assoc (if ready? request {:request 0 :batch empty-batch}) :height height)]
                                              (assoc v :id (tm/content-id v))))
                              :on-finalize (fn [vertices]
                                             (doseq [v vertices]
@@ -212,8 +239,8 @@
         (let [file (io/file dir (str "request-" n))
               action (await! #(cond (.isFile (io/file dir "stop")) :stop (.isFile file) :submit))]
           (when (= :submit action)
-            (let [batch (edn/read-string (slurp file))]
-              (ensure! (and (not= "[]" batch) (demo-batch? genesis chain batch)) "Invalid devnet request")
+            (let [batch (read-request file batch-limit)]
+              (ensure! (and (not= empty-batch batch) (demo-batch? genesis chain batch)) "Invalid devnet request")
               (reset! pending {:request n :batch batch}))
             (await! #(every? (fn [peer] (= n (get-in @outcomes [peer :proposal :request]))) ids))
             (ensure! (apply = (vals @outcomes)) "Validator receipts or states disagree")
@@ -236,7 +263,7 @@
         (doseq [c (vals dbs)] (d/release c))))))
 
 (defn validators! [dir]
-  (run-validators! dir {:open-ledger open-ledger :demo-batch? demo-batch?
+  (run-validators! dir {:open-ledger open-ledger :demo-batch? demo-batch? :batch-limit 16384
                         :apply-value! apply-value! :state state}))
 
 (defn -main [mode dir]

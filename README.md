@@ -16,7 +16,7 @@ should hold.*
 
 ## What it is
 
-A transaction is ordinary datahike transaction data, signed:
+A sender signs a vector of Datahike entity maps and write operations.
 
 ```clojure
 {:chain :urd-net
@@ -27,16 +27,18 @@ A transaction is ordinary datahike transaction data, signed:
  :signature  "<base64url Ed25519>"}
 ```
 
-and the whole boundary is one pipeline:
+Validators apply an ordinary signed write in this order.
 
 ```
-chain -> known sender -> key authorised by genesis -> signature
-      -> nonce -> funds -> ONE speculative transaction
-      -> write scope -> invariants -> charge
+bounded envelope → chain and input checks → authorised signing key → signature
+  → nonce and funds → permitted operations → bounded transaction preparation
+  → ownership and price → change guards → settlement and storage → commit
 ```
 
-Each step is cheaper than the one after it and each can refuse alone, which is
-how a node is stopped from working hard for a message anyone can send.
+A single entity retraction can remove an entire component tree. Datahike
+accounts for rows visited during preparation, and Skuld checks ownership and
+guards against the resulting changes. The transaction specification lists
+the supported forms, limits, fees and refusal reasons. [Ordinary signed writes](doc/transactions.md#ordinary-signed-writes)
 
 ### Identity is a genesis hash, not a public key
 

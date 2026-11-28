@@ -7,6 +7,8 @@
             [skuld.boundary :as boundary]
             [skuld.guard :as guard]
             [skuld.ident :as ident]
+            [skuld.transaction :as transaction]
+            [skuld.wire :as wire]
             [skuld.ledger.account :as account]
             [skuld.ledger.cost :as cost]
             [skuld.ledger.authz :as authz]
@@ -109,3 +111,16 @@
       (is (= :unknown-sender (admit (nested 64))))
       (is (= :input-limit (admit (nested 65))))
       (is (= :input-limit (admit [(zipmap (range 32768) (repeat 1))]))))))
+
+(deftest wire-and-decoded-scalar-boundaries
+  (let [n wire/max-envelope-bytes
+        in #(java.io.ByteArrayInputStream. (byte-array %))]
+    (is (= [{} nil] (wire/decode-envelope (byte-array [-96]))))
+    (is (= [nil :invalid-envelope] (wire/decode-envelope (byte-array [-96 0]))))
+    (is (= n (alength (wire/read-frame (in n) n))))
+    (let [stream (in (+ n 8))]
+      (is (thrown? clojure.lang.ExceptionInfo (wire/read-frame stream n)))
+      (is (= 7 (.available stream))))
+    (is (transaction/input-fits? [(byte-array n)]))
+    (is (not (transaction/input-fits? [(byte-array (quot n 2)) (byte-array (inc (quot n 2)))])))
+    (is (not (transaction/input-fits? [(.repeat "é" (inc (quot n 2)))])))))

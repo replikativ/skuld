@@ -45,27 +45,8 @@
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]
             [skuld.guard :as guard]
-            [skuld.invariant :as inv]))
-
-(def ^:private max-input-nodes 65536)
-(def ^:private max-input-depth 64)
-
-(defn- input-fits? [tx-data]
-  (let [remaining (volatile! max-input-nodes)]
-    (letfn [(visit [form depth]
-              (and (<= depth max-input-depth)
-                   (pos? @remaining)
-                   (do
-                     (vswap! remaining dec)
-                     (cond
-                       (map? form)
-                       (reduce-kv (fn [_ k v]
-                                    (if (and (visit k (inc depth)) (visit v (inc depth)))
-                                      true (reduced false)))
-                                  true form)
-                       (coll? form) (every? #(visit % (inc depth)) form)
-                       :else true))))]
-      (visit tx-data 0))))
+            [skuld.invariant :as inv]
+            [skuld.transaction :as transaction]))
 
 (defn admit
   "Decide, price, and produce the transaction to apply.
@@ -88,7 +69,7 @@
            (not (and (nat-int? (:fuel envelope)) (<= (:fuel envelope) guard/max-fuel))))
       {:ok? false :reason :invalid-fuel :fee 0 :apply []}
 
-      (not (input-fits? (:tx-data envelope)))
+      (not (transaction/input-fits? (:tx-data envelope)))
       {:ok? false :reason :input-limit :fee 0 :apply []}
 
       ;; The genesis is read from the ACCOUNT, not from the envelope: it is
@@ -111,27 +92,24 @@
                               public-key sender))
       {:ok? false :reason :sender-key-mismatch :fee 0 :apply []}
 
-      ;; Charged nothing: a bad signature names no account we can debit, so a
-      ;; fee would be taken from whoever the forger claimed to be.
-      (not (<!! (authz/verified-author? envelope)))
-      {:ok? false :reason :bad-signature :fee 0 :apply []}
-
       :else
-      (let [settled (account/settle db envelope
-                                    {:schedule schedule})]
-        (if-not (:ok? settled)
-          settled
-          (let [vs (try
-                     (let [forms (:apply settled)]
-                       (inv/violations (d/with db forms) forms))
+      (let [{:keys [payload reason]} (<!! (authz/verify-payload envelope))]
+        (if reason
+          {:ok? false :reason reason :fee 0 :apply []}
+          (let [settled (account/settle db payload {:schedule schedule})]
+            (if-not (:ok? settled)
+              settled
+              (let [vs (try
+                         (let [forms (:apply settled)]
+                           (inv/violations (d/with db forms) forms))
                      ;; A guard that throws is a guard that failed, not a
                      ;; transaction that passed. An invariant query is
                      ;; attacker-supplied, so a malformed one escaping here
                      ;; would take the node down on a transaction consensus
                      ;; has already ordered.
-                     (catch Throwable _ [{:attribute :invariant/threw}]))]
-            (if (seq vs)
-              (let [refused (account/refusal-settlement db envelope schedule settled)]
-                (assoc refused :ok? false :reason :invariant-violated
-                       :violations (mapv :attribute vs)))
-              settled)))))))
+                         (catch Throwable _ [{:attribute :invariant/threw}]))]
+                (if (seq vs)
+                  (let [refused (account/refusal-settlement db envelope schedule settled)]
+                    (assoc refused :ok? false :reason :invariant-violated
+                           :violations (mapv :attribute vs)))
+                  settled)))))))))
