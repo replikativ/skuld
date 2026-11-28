@@ -78,7 +78,9 @@
           (is (= #{[7 1]} (d/q [:find '?x '?y :where ['?e a '?x] ['?e b '?y]] @c)))
           (is (= 10 (:nonce (account/account @c sender)))))
         (let [[too-many] (submit 4 [(tx 11 (mapv #(hash-map :db/id (str "more-" %) a %) (range 33)) 128)])
-              [storage] (submit-with 5 {:storage-rate 1000000000}
+              owner (d/entity @c [:urd.account/key sender])
+              rate (quot (- (:urd.account/balance owner) 3000) (:urd.account/storage-bytes owner))
+              [storage] (submit-with 5 {:storage-rate rate}
                                      [(tx 12 [{:db/id "cannot-store" a 8}] 8)])]
           (is (= [:change-limit 0] ((juxt :reason :fuel) too-many)))
           (is (= [:insufficient-storage 1] ((juxt :reason :fuel) storage)))

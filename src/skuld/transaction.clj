@@ -1,7 +1,23 @@
 (ns skuld.transaction
-  (:require [datahike.schema :as schema]))
+  (:require [datahike.array :as arr]
+            [datahike.schema :as schema]))
 
 (def max-scalar-bytes 1048576)
+
+(defn value-bytes
+  "Protocol size of a stored datom value, shared by fee and residency pricing."
+  [v]
+  (cond
+    (nil? v) 0
+    (bytes? v) (alength ^bytes v)
+    (vector? v) (reduce + (+ 2 (max 0 (dec (count v)))) (map value-bytes v))
+    (arr/float-array? v) (* Float/BYTES (alength ^floats v))
+    (arr/double-array? v) (* Double/BYTES (alength ^doubles v))
+    :else (let [s (if (string? v) v
+                      (binding [*print-length* nil *print-level* nil *print-meta* false
+                                *print-readably* true *print-dup* false]
+                        (pr-str v)))]
+            (alength (.getBytes ^String s java.nio.charset.StandardCharsets/UTF_8)))))
 
 (defn- scalar-weight [x limit]
   ;; UTF-8 bytes for text. Check UTF-16 length before allocating a bounded

@@ -90,9 +90,12 @@
 
       :else
       (let [{:keys [payload reason]} (<!! (authz/verify-payload envelope))]
-        (if reason
-          {:ok? false :reason reason :fee 0 :apply []}
-          (let [settled (account/settle db payload (assoc policy :preparation-remaining remaining))]
+        (cond
+          reason {:ok? false :reason reason :fee 0 :apply []}
+          (and (contains? envelope :storage-terms)
+               (not (<!! (authz/valid-acceptances? envelope #(:genesis (account/account db %))))))
+          {:ok? false :reason :invalid-storage-acceptance :fee 0 :apply []}
+          :else (let [settled (account/settle db payload (assoc policy :preparation-remaining remaining))]
             (if-not (:ok? settled)
               settled
               (let [forms (:apply settled)

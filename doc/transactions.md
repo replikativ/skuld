@@ -145,10 +145,11 @@ grows and shrinks internally is legitimate, and rather than an escrow because a
 refund is a payment — and a transaction that pays its own sender is a minting
 attack waiting to be found.
 
-> **Known gap.** The check is per *transaction*, against the account's full
-> balance, and no cumulative usage counter is persisted. Split the same writes
-> across N transactions and the bound is evaded; the only real limit on state
-> growth today is the gas fee.
+The ledger persists cumulative usage per account and checks the liquid balance
+after fees. A charged refusal that would consume previously reserved collateral
+returns `:insufficient-spendable` with zero fee and the nonce available.
+An ownership change exceeding the shared storage scan budget returns
+`:storage-transfer-limit`. [Collateral and attribution](economics.md)
 
 ## What is not checked here
 
@@ -191,6 +192,17 @@ pricing pass. A separate block allowance also covers logical expansion in
 speculative settlement. Decoding, ownership lookups, trusted invariant queries,
 physical index work, and the final Datahike commit have costs outside this counter.
 
+## Block recovery
+
+Every non-empty settlement commits its nonce, fee, effects and block progress
+together. Progress includes the input digest, completed receipts, staking
+intents and remaining budgets. A validator receiving the interrupted block
+continues from that point. A conflicting block is refused. The final commit
+applies staking movements and the height together after conservation checks.
+Redelivering the most recently completed block returns its recorded outcome.
+Use `skuld.block/finalized-db` for application reads across the interval;
+the SDK account and guard accessors use it automatically. Confirmed receipts omit the internal settlement forms.
+
 ## Block capacity
 
 | Resource | Draft ceiling | Enforcement |
@@ -198,7 +210,7 @@ physical index work, and the final Datahike commit have costs outside this count
 | Submitted envelopes | 8 | Check before touching the ledger. Every envelope occupies a slot. |
 | Envelope bytes combined | 4 MiB | Sum actual frame lengths, including malformed frames. In-process maps use their archival CBOR encoding. |
 | Logical preparation units | 131,072 | Share actual units across ordinary pricing and successful admission’s settlement preview, including attempted passes that throw or lead to a refusal. |
-| Datoms in successful settlements | 1,024 | Count the complete preview, including fee and nonce datoms. Debit the allowance upon successful commit. |
+| Datoms in successful settlements | 1,024 | Count the complete preview, including fee, nonce and storage-counter datoms. Debit the allowance upon successful commit. |
 
 A block exceeding either structural limit is invalid as a whole. Validators
 can call `skuld.block/transactions-fit?` on the proposed envelope sequence.

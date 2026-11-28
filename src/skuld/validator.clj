@@ -26,13 +26,11 @@
 
   Prints one line prefixed `VALIDATOR ` so the parent can find it among
   datahike's logging."
-  (:require [clojure.core.async :refer [<!!]]
-            [clojure.edn]
+  (:require [clojure.edn]
             [clojure.string]
-            [netz.identity :as nid]
+            [skuld.client :as client]
             [datahike.api :as d]
             [hasch.core :as hasch]
-            [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
@@ -64,21 +62,12 @@
        (crypto/bytes->base64 (:private id)) ":"
        (crypto/bytes->base64 (.getBytes (pr-str (:genesis id)) "UTF-8"))))
 
-(defn new-identity
-  "A fresh identity in the shape the harness passes around."
-  []
-  (let [id (<!! (nid/generate-identity))]
-    {:public (get-in id [:operational :public])
-     :private (get-in id [:operational :private])
-     :genesis (:genesis id)
-     :ns (authz/namespace-for (:genesis id))}))
+(defn new-identity [] (client/signer (client/new-identity)))
 
 (defn- hex [k] (:ns k))
 
 (defn- envelope [k nonce tx]
-  (let [sig (<!! (sign/sign (:private k) (authz/tx-digest chain (hex k) nonce tx)))]
-    {:chain chain :sender (hex k) :public-key (:public k)
-     :signature (crypto/bytes->base64 sig) :nonce nonce :tx-data tx}))
+  (client/sign-write k chain nonce tx))
 
 (defn- genesis [alice bob]
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -87,7 +76,10 @@
         c (d/connect cfg)]
     (d/transact c account/schema)
     (d/transact c block/schema)
-    (d/transact c [{:db/ident (keyword (hex alice) "note")
+    (d/transact c [{:db/ident (keyword (hex alice) "binary")
+                    :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
+                   {:db/ident :label :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                   {:db/ident (keyword (hex alice) "note")
                     :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
                    {:db/ident (keyword (hex bob) "note")
                     :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
@@ -120,7 +112,8 @@
                   (block/apply-block
                    c {:chain chain}
                    {:height h :time (* h 1000) :commit (commit h)
-                    :txs [(envelope alice h [{:db/id -1 (keyword (hex alice) "note") (str "a" h)}])
+                    :txs [(envelope alice h [{:db/id -1 (keyword (hex alice) "note") (str "a" h)
+                                              (keyword (hex alice) "binary") (byte-array [1 2 3]) :label "é"}])
                           (envelope bob   h [{:db/id -1 (keyword (hex bob) "note") (str "b" h)}])]})))
                nil (range 1 (inc n)))]
     {:blocks n

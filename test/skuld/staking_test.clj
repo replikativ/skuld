@@ -246,14 +246,14 @@
             will not answer, and the mechanism exists to remove a validator
             that is hurting liveness NOW. So economic churn waits and provable
             absence does not."
-    (let [alice (kp)
-          conn (conn! [alice])
+    (let [alice (kp) bob (kp)
+          conn (conn! [alice bob])
           params (assoc stake/default-params
                         :liveness {:signed-blocks-window 8
                                    :min-signed-per-window (r/of 1 2)
                                    :downtime-jail-duration 600000})
           p {:chain chain :epoch-length 1000 :stake-params params}
-          _ (block! conn p 1 [(create-validator-tx alice 1)])
+          _ (block! conn p 1 [(create-validator-tx alice 1) (create-validator-tx bob 1)])
           _ (block! conn p 2 [(delegate-tx alice 2 (ns-of alice) 5000000)])
           ;; Force the set to be announced once, so `:last-set` has a baseline
           ;; that jailing can then diff against.
@@ -262,7 +262,7 @@
           absent (fn [h] (block/apply-block
                           conn p {:height h :time (* h 1000)
                                   :commit {(ns-of alice) {:power 5 :vote :absent}}
-                                  :txs []}))
+                                  :txs (if (= h 4) [(delegate-tx bob 2 (ns-of bob) 3000000)] [])}))
           ;; Heights 4..59, none of which is a multiple of the 1000-block
           ;; epoch, so nothing here reaches consensus by the ordinary route.
           run (mapv absent (range 4 60))
@@ -272,6 +272,7 @@
                             run)]
       (is (get-in (:stake final) [:validators (ns-of alice) :jailed?])
           "the ledger jailed it")
+      (is (= [{:id (ns-of bob) :power 3}] (:updates (block! conn (assoc p :epoch-length 60) 60 []))))
       (is (= 1 (count removals))
           "and the removal reached consensus without waiting for the epoch --
            exactly once, because `commit-set` advances the baseline when it is
@@ -314,3 +315,41 @@
       (is (= :out-of-scope (:reason (first (:results b)))))
       (is (= [:protocol-attribute]
              (mapv :reason (:violations (first (:results b)))))))))
+
+(deftest unbonding-pays-the-delegator-once
+  (let [alice (kp) bob (kp) c (conn! [alice bob])
+        p (assoc policy :stake-params (assoc stake/default-params :unbonding-time 2000 :max-evidence-age 1000))
+        v (ns-of alice)
+        balance #(:balance (account/account @c (ns-of bob)))]
+    (block! c p 1 [(create-validator-tx alice 1) (delegate-tx bob 1 v 3000000)])
+    (let [result (block! c p 2 [(envelope bob 2 (intent {:urd.stake.intent/op :undelegate
+                                                         :urd.stake.intent/validator v
+                                                         :urd.stake.intent/amount 3000000}))])
+          prior (balance)]
+      (is (:ok? (first (:intents result))))
+      (block! c p 3 [])
+      (is (= prior (balance)))
+      (block! c p 4 [])
+      (is (= (+ prior 3000000) (balance)))
+      (block! c p 5 [])
+      (is (= (+ prior 3000000) (balance))))))
+
+(deftest rewards-and-commission-reach-only-their-beneficiaries
+  (let [alice (kp) bob (kp) c (conn! [alice bob]) v (ns-of alice)
+        action (fn [id nonce op] (envelope id nonce (intent {:urd.stake.intent/op op
+                                                             :urd.stake.intent/validator v})))
+        balance (fn [id] (:balance (account/account @c (ns-of id))))]
+    (block! c policy 1 [(create-validator-tx alice 1) (delegate-tx bob 1 v 3000000)])
+    (block/apply-block c policy {:height 2 :time 2000 :commit {v {:power 3 :vote :commit}} :txs []})
+    (let [a (balance alice) b (balance bob)
+          out (block! c policy 3 [(action bob 2 :withdraw-commission)
+                                  (action alice 2 :withdraw-commission) (action bob 3 :withdraw-rewards)])
+          [bad commission rewards] (:intents out)
+          [f1 f2 f3] (map :fee (:results out))]
+      (is (= :not-your-namespace (:reason bad)))
+      (is (:ok? commission))
+      (is (:ok? rewards))
+      (is (> (balance alice) (- a f2)))
+      (is (> (balance bob) (- b f1 f3)))
+      (is (zero? (get-in out [:stake :validators v :commission-pool])))
+      (is (zero? (:difference (block/reconcile-supply @c 20000000)))))))

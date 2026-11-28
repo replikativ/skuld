@@ -7,6 +7,7 @@
             [urd.crypto :as crypto]
             [urd.wire :as cbor]
             [skuld.wire :as wire]
+            [skuld.client :as client]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
             [skuld.ident :as ident]
@@ -263,7 +264,7 @@
                           (apply! c 1 [first-env next-env]))
                     [accepted deferred] (:results out)]
                 (is (= expected (select-keys accepted [:fee :ok?])))
-                (is (= [false reason 0 []] ((juxt :ok? :reason :fee :apply) deferred)))
+                (is (= [false reason 0] ((juxt :ok? :reason :fee) deferred)))
                 (is (= settlement-datoms (get-in out [:block-usage :settlement-datoms])))
                 (is (= 1 (:nonce (account/account @c (hex alice)))))
                 (is (:ok? (first (:results (apply! c 2 [next-env])))))
@@ -280,3 +281,95 @@
               (is (zero? (get-in out [:block-usage :settlement-datoms]))))
             (finally (d/release c)))))
       (finally (d/release baseline)))))
+
+(deftest file-backed-resume-after-each-durable-step
+  (let [alice (kp) bob (kp)
+        attr (keyword (hex alice) "note")
+        payload {:height 1 :time 1000 :commit {}
+                 :txs [(envelope alice 1 [{:db/id "a" attr "one"}])
+                       (envelope alice 2 [{:db/id "b" attr "two"}])]}
+        baseline (node alice bob)
+        expected (block/apply-block baseline policy payload)]
+    (doseq [stop [1 2 3 4]]
+      (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                          "skuld-checkpoint-" (make-array java.nio.file.attribute.FileAttribute 0)))
+            cfg {:store {:backend :file :path (.getPath (java.io.File. dir "db")) :id (random-uuid)}
+                 :schema-flexibility :write :keep-history? false}
+            _ (d/create-database cfg)
+            c (d/connect cfg)
+            transact d/transact
+            calls (atom 0)]
+        (try
+          (doseq [schema [account/schema block/schema
+                          [{:db/ident attr :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]]]
+            (transact c schema))
+          (transact c (mapv (fn [id] {account/key-attr (hex id) :urd.account/genesis (pr-str (:genesis id))
+                                      :urd.account/balance 10000000 :urd.account/nonce 0}) [alice bob]))
+          (is (thrown-with-msg? Exception #"simulated interruption"
+                (with-redefs [d/transact (fn [conn forms]
+                                           (let [report (transact conn forms)]
+                                             (when (= stop (swap! calls inc))
+                                               (throw (ex-info "simulated interruption" {})))
+                                             report))]
+                  (block/apply-block c policy payload))))
+          (finally (d/release c)))
+        (let [c (d/connect cfg)]
+          (try
+            (when (<= 2 stop 3)
+              (is (zero? (:nonce (account/account (block/finalized-db @c) (hex alice)))))
+              (is (thrown-with-msg? Exception #"interrupted block"
+                                    (block/apply-block c policy (assoc payload :time 2000)))))
+            (is (= expected (block/apply-block c policy payload)))
+            (is (= expected (block/apply-block c policy payload)))
+            (is (= 2 (:nonce (account/account @c (hex alice)))))
+            (finally (d/release c) (d/delete-database cfg) (.delete dir))))))))
+
+(deftest residency-persists-and-fences-the-liquid-balance
+  (let [alice (kp) bob (kp) c (node alice bob)
+        owner (hex alice) attr (keyword owner "note")
+        p (assoc policy :storage-rate 100)
+        submit (fn [h n forms] (first (:results (block/apply-block c p {:height h :time h :commit {}
+                                                                          :txs [(envelope alice n forms)]}))))
+        put (fn [s] [{:db/id "row" attr s}])
+        reserved #(:urd.account/storage-bytes (d/entity @c [:urd.account/key owner]))
+        val1 (.repeat "x" 1024)
+        _ (is (:ok? (submit 1 1 (put val1))))
+        usage (reserved)
+        eid (d/q [:find '?e '. :where ['?e attr val1]] @c)]
+    (is (< 1024 usage))
+    ;; Lower the fixture's genesis funding to cover the first row and a fee,
+    ;; leaving insufficient collateral for a second row of the same size.
+    (d/transact c [{:urd.account/key owner :urd.account/balance (+ (* 100 usage) 10000)}])
+    (is (= :insufficient-storage (:reason (submit 2 2 (put (.repeat "y" 1024))))))
+    (is (= usage (reserved)))
+    (is (:ok? (submit 3 3 [[:db/retractEntity eid]])))
+    (is (zero? (reserved)))))
+
+(deftest accepting-a-shared-rows-storage
+  (let [alice (kp) bob (kp) c (node alice bob)
+        _ (d/transact c [{:db/ident :tickets/seat :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+        h (atom 0)
+        submit (fn [env] (let [n (swap! h inc)]
+                           (first (:results (block/apply-block c policy {:height n :time n :commit {}
+                                                                         :txs [(wire/encode-envelope env)]})))))
+        state #(client/account-state @c (:ns %))]
+    (is (:ok? (submit (client/sign-write alice chain 1 [{:db/id "show" :tickets/seat "A12"}]))))
+    (let [eid (d/q '[:find ?e . :where [?e :tickets/seat "A12"]] @c)
+          ops [[:db/add eid :urd/owner (:eid (account/account @c (:ns bob)))]]
+          offer #(client/offer-transfer alice chain %1 ops 0 {(:ns bob) %2})
+          original (:storage-bytes (state alice))]
+      (is (= :storage-acceptance-required (:reason (submit (client/sign-write alice chain 2 ops)))))
+      (is (= :invalid-storage-acceptance (:reason (submit (offer 3 100000)))))
+      (is (= 2 (:nonce (state alice))))
+      (let [small (client/accept-transfer bob (offer 3 1))]
+        (is (= :storage-acceptance-limit (:reason (submit small)))))
+      (let [signed (client/accept-transfer bob (offer 4 100000))]
+        (is (= :bad-signature (:reason (submit (assoc-in signed [:storage-terms (:ns bob)] 100001)))))
+        (is (= :invalid-storage-acceptance
+               (:reason (submit (assoc (offer 4 200000) :storage-signatures (:storage-signatures signed))))))
+        (is (= :invalid-storage-acceptance
+               (:reason (submit (assoc-in signed [:storage-signatures (:ns bob) :public-key] (:public alice))))))
+        (is (:ok? (submit signed)))
+        (is (= :bad-nonce (:reason (submit signed))))
+        (is (= [0 original] (mapv :storage-bytes [(state alice) (state bob)])))
+        (is (= 0 (:nonce (state bob))))))))

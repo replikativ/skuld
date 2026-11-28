@@ -484,25 +484,28 @@
            (initialize-delegation d v shares))
        amt])))
 
-(defn delegate
-  "Bond `amount` from `d` to `v`. Returns state.
+(defn delegate-settlement
+  "Bond `amount` from `d` to `v`. Returns [state liquid-reward].
 
   Settles any existing rewards first, so the delegation's stake snapshot is
   never stale across a share change."
   [state d v amount]
-  (let [state (if (get-in state [:delegations [d v]])
-                (first (withdraw-rewards state d v))
-                (first (increment-period state v)))
+  (let [[state reward] (if (get-in state [:delegations [d v]])
+                         (withdraw-rewards state d v)
+                         [(first (increment-period state v)) 0])
         val*  (get-in state [:validators v])
         issued (shares-for val* amount)
         existing (get-in state [:delegations [d v] :shares] (bigint 0))]
-    (-> state
+    [(-> state
         (update-in [:validators v :tokens] + amount)
         (update-in [:validators v :shares] (fnil +' (bigint 0)) issued)
-        (initialize-delegation d v (+' existing issued)))))
+        (initialize-delegation d v (+' existing issued))) reward]))
 
-(defn undelegate
-  "Begin unbonding `shares` of `[d v]`. Returns `[state tokens]`.
+(defn delegate [state d v amount]
+  (first (delegate-settlement state d v amount)))
+
+(defn undelegate-settlement
+  "Begin unbonding shares. Returns [state unbonding-tokens liquid-reward].
 
   Creates an entry stamped with the CURRENT height, which is what makes it
   retroactively slashable for anything that happened at or after it."
@@ -526,7 +529,7 @@
             (throw (ex-info "too many unbonding entries: the cap is what bounds
                              the slashing loop"
                             {:delegator d :validator v :entries (count entries)})))
-        [state] (withdraw-rewards state d v)
+        [state reward] (withdraw-rewards state d v)
         val*    (get-in state [:validators v])
         amount  (tokens-for val* shares)
         held    (get-in state [:delegations [d v] :shares])
@@ -544,7 +547,10 @@
          ;; are exhaustive. They were not before.
          (cond-> (not (pos? left)) (update :delegations dissoc [d v]))
          (cond-> (pos? left) (initialize-delegation d v left)))
-     amount]))
+     amount reward]))
+
+(defn undelegate [state d v shares]
+  (let [[st amount] (undelegate-settlement state d v shares)] [st amount]))
 
 (defn complete-unbonding
   "Pay out every matured entry for `[d v]`. Returns `[state amount]`."

@@ -75,6 +75,8 @@
    {:db/ident :urd.account/balance
     :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.account/storage-bytes :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
    {:db/ident :urd.account/nonce
     :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}
@@ -187,7 +189,8 @@
   refuses `:urd/fee` anywhere but a transaction entity. This is the second
   one, and it is the cheaper of the two to be sure of."
   [db since-tx]
-  (let [rows (->> (d/datoms db :aevt fee-attr)
+  (let [rows (->> (d/seek-datoms db :aevt fee-attr (inc since-tx))
+                  (take-while #(= fee-attr (nth % 1)))
                   (filter (fn [dt] (and (= (nth dt 0) (nth dt 3))
                                         (> (nth dt 0) since-tx)))))]
     {:total (reduce +' 0 (map #(nth % 2) rows))

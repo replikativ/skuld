@@ -56,7 +56,8 @@
   which is the thing a budget exists to prevent.
 
   Pricing also enforces the protocol limit on logical transaction expansion."
-  (:require [datahike.experimental.transaction :as tx]))
+  (:require [skuld.transaction :as transaction]
+            [datahike.experimental.transaction :as tx]))
 
 (def preparation-limit
   "Maximum logical expansion units in one speculative pricing pass."
@@ -100,25 +101,12 @@
    :datom-retracted  100
    :byte               1})
 
-(defn- value-bytes
-  "A cheap, deterministic size for a datom's value.
-
-  Deterministic is the requirement, not accurate: two validators must agree,
-  and `pr-str` on the value is identical everywhere for the value types
-  datahike stores. It is charged per byte, so the constant factor is the
-  schedule's business."
-  [v]
-  (cond
-    (string? v) (count v)
-    (nil? v)    0
-    :else       (count (pr-str v))))
-
 (defn datom-cost
   "What one produced datom costs, under `schedule`."
   [schedule datom]
   (let [added? (nth datom 4)]
     (+ (if added? (:datom-added schedule) (:datom-retracted schedule))
-       (* (:byte schedule) (value-bytes (nth datom 2))))))
+       (* (:byte schedule) (transaction/value-bytes (nth datom 2))))))
 
 (defn prepare
   "Prepare against a single block executor's remaining units. Every attempted

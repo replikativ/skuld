@@ -215,15 +215,17 @@ An ordinary delegator triggered that by unbonding completely, for the price of
 two transactions. Vanished rows are now zeroed rather than left; zeroing rather
 than retracting because the read path already drops zero-share rows.
 
+Matured delegator principal is credited to its liquid account in the same commit as the final block height. The block checks delegation against liquid balance available after storage collateral.
+
+Delegators can request `:withdraw-rewards` for their own position. Validator operators can request `:withdraw-commission` and `:unjail` for their own namespace. A share change credits already-earned rewards in the same block.
+
 ## Not built
 
 Verified by grep, and stated on the README's front page:
 
-- **`complete-unbonding` has no caller.** Unbonded principal leaves the balance
-  and never returns.
-- **`handle-equivocation` and `unjail` have no callers.** Double-sign slashing
+- **`handle-equivocation` has no authenticated evidence entry point.** Double-sign slashing
   is machinery with nothing driving it from a block.
-- **`check-solvency` is not asserted per block.**
+- Supply reconciliation runs as an operator audit using an independently known genesis supply.
 
 ## See also
 

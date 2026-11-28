@@ -277,14 +277,45 @@
   ([chain sender nonce tx-data fuel]
    (wire/signing-bytes {:chain chain :sender sender :nonce nonce :tx-data tx-data :fuel fuel})))
 
+(defn write-payload [envelope]
+  (select-keys envelope [:chain :sender :nonce :tx-data :fuel :storage-terms]))
+
+(defn offered-write-bytes [envelope]
+  (wire/signing-bytes (write-payload envelope)))
+
+(defn acceptance-bytes [envelope recipient]
+  (wire/signing-bytes {:kind :skuld/accept-storage :recipient recipient
+                       :write (write-payload envelope)}))
+
+(defn valid-storage-terms? [terms]
+  (and (map? terms) (<= 1 (count terms) 8)
+       (every? (fn [[recipient limit]] (and (key-namespace? recipient) (nat-int? limit))) terms)))
+
+(defn valid-acceptances?
+  "Check every declared recipient against its on-chain identity. A missing
+   countersignature leaves the primary sender's nonce available."
+  [envelope genesis-for]
+  (go
+    (try
+      (let [terms (:storage-terms envelope) proofs (:storage-signatures envelope)]
+        (and (valid-storage-terms? terms) (map? proofs) (= (set (keys terms)) (set (keys proofs)))
+             (loop [[owner & more] (sort (keys terms))]
+               (if-not owner true
+                 (let [{:keys [public-key signature]} (get proofs owner)]
+                   (and (bytes? public-key) (= 32 (alength ^bytes public-key))
+                        (string? signature) (<= (count signature) 88)
+                        (authorised? (genesis-for owner) public-key owner)
+                        (true? (<! (sign/verify public-key (acceptance-bytes envelope owner)
+                                                (crypto/base64->bytes signature))))
+                        (recur more)))))))
+      (catch Exception _ false))))
+
 (defn verify-payload
   "Return the decoded signed payload or a stable refusal on a channel."
   [{:keys [chain sender public-key signature nonce tx-data fuel] :as envelope}]
   (go
     (try
-      (let [payload (if (contains? envelope :fuel)
-                      (tx-digest chain sender nonce tx-data fuel)
-                      (tx-digest chain sender nonce tx-data))]
+      (let [payload (offered-write-bytes envelope)]
         (cond
           (> (alength ^bytes payload) envelope-wire/max-envelope-bytes)
           {:reason :wire-limit}

@@ -124,7 +124,7 @@
   under `urd.stake`."
   [ns* root]
   (or (= ns* root)
-      (.startsWith ^String ns* (str root "."))))
+      (and ns* (.startsWith ^String ns* (str root ".")))))
 
 (defn protocol-attribute?
   "Is `attr` part of the ledger's own bookkeeping?

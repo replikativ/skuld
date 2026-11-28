@@ -44,6 +44,9 @@
   Both are in the `urd.stake` namespace, which `ownership/protocol-attribute?`
   refuses to let any sender write."
   (:require [clojure.edn :as edn]
+            [boring.core :as cbor]
+            [hasch.core :as hasch]
+            [urd.crypto :as crypto]
             [datahike.api :as d]
             [skuld.ledger.account :as account]
             [skuld.ledger.cost :as cost]
@@ -87,6 +90,12 @@
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one
     :db/unique :db.unique/identity}
+   {:db/ident :urd.stake/storage-initialized :db/valueType :db.type/boolean
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake/block-pending? :db/valueType :db.type/boolean
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake/block-checkpoint :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one :db/noHistory true}
    ;; Global scalars only: height, time, community pool, pending issuance, the
    ;; last announced set. Bounded by `max-validators`, not by adoption.
    {:db/ident :urd.stake/globals
@@ -232,7 +241,7 @@
           :urd.stake.unbonding/entries (pr-str entries)})))
 
 (defn- globals-of [st]
-  (select-keys st [:height :time :community :pending-issuance :last-set :last-validator-updates]))
+  (select-keys st [:height :time :community :issued :pending-issuance :last-set :last-validator-updates]))
 
 (defn- existing-ids
   "The ids currently stored under `attr`."
@@ -444,7 +453,7 @@
         ;; reserved capacity, bounded by the number of envelopes in a block.
         (d/with db (:apply admission)))))
 
-(defn- apply-envelope! [conn policy frame remaining settlement-left intents]
+(defn- prepare-envelope [conn policy frame remaining settlement-left intents]
   (let [[env refusal] (wire/decode-envelope frame)
         admission (cond
                     refusal {:ok? false :reason refusal :fee 0 :apply []}
@@ -452,49 +461,105 @@
                     {:ok? false :reason :ambiguous-envelope :fee 0 :apply []}
                     (contains? env :application)
                     (if-let [admit (:admit-application policy)]
-                      (admit @conn policy env)
+                      (let [r (admit @conn policy env)]
+                        (cond-> r (:ok? r) (update :apply conj {:db/id "datahike.tx" :urd/sender (:sender env)})))
                       {:ok? false :reason :unsupported-application :fee 0 :apply []})
                     (contains? env :registration)
                     (deploy/admit-block-registration @conn policy env)
                     :else (boundary/admit-prepared conn policy env remaining))
-        receipt (dissoc admission ::boundary/report)]
+        receipt (dissoc admission ::boundary/report)
+        rate (:storage-rate policy storage/default-rate)
+        protect-fee (fn [r]
+                      (if (> (:fee r) (storage/spendable @conn (:sender env) rate))
+                        {:ok? false :reason :insufficient-spendable :fee 0 :apply []}
+                        r))]
     (if-not (seq (:apply receipt))
       receipt
       (let [report (settlement-report @conn admission remaining)
             n (count (:tx-data report))
             refuse! (fn [reason]
                       (let [refused (postcondition-refusal @conn policy env receipt)]
-                        (d/transact conn (:apply refused))
-                        (assoc refused :ok? false :reason reason)))]
+                        (protect-fee (assoc refused :ok? false :reason reason))))]
         (cond
+          (not (:ok? receipt)) (protect-fee receipt)
           (nil? report) {:ok? false :reason :block-preparation-limit :fee 0 :apply []}
           (and (:ok? receipt) (> n max-settlement-datoms)) (refuse! :settlement-limit)
           (and (:ok? receipt) (> n @settlement-left))
           {:ok? false :reason :block-settlement-limit :fee 0 :apply []}
           :else
-          (let [usage (storage/usage-delta report (:sender env))
-                short (storage/check {:balances (into {} (for [[k _] usage]
-                                                           [k (:balance (account/account @conn k) 0)]))
-                                      :usage usage :rate (:storage-rate policy storage/default-rate)})]
-            (if (seq short)
-              (assoc (refuse! :insufficient-storage) :shortfall (vec short))
-              (let [{:keys [tx-data]} (d/transact conn (:apply receipt))]
-                (when (:ok? receipt) (vswap! settlement-left - n))
-                (vswap! intents into (map (fn [i] [(:sender env) i]) (staking/intents tx-data)))
-                receipt))))))))
+          (let [accounting (try (storage/usage-delta report)
+                           (catch clojure.lang.ExceptionInfo e
+                             (if (#{:storage-transfer-limit :unowned-storage} (:reason (ex-data e))) (:reason (ex-data e)) (throw e))))
+                delta (when (map? accounting) accounting)
+                terms (when (:tx-data env) (:storage-terms env))
+                recipients (storage/transfer-recipients report (:sender env))
+                owners (conj (set (keys delta)) (:sender env))
+                usage (into {} (for [k owners] [k (+ (storage/recorded @conn k) (get delta k 0))]))
+                balances (into {} (for [k owners] [k (:balance (account/account (:db-after report) k) 0)]))
+                short (storage/check {:balances balances :usage usage :rate rate})
+                counters (for [[k change] (sort-by key delta) :when (not (zero? change))]
+                           {:urd.account/key k :urd.account/storage-bytes (get usage k)})
+                n (+ n (reduce + 0 (for [[k change] delta :when (not (zero? change))]
+                                     (if (:urd.account/storage-bytes (d/entity @conn [:urd.account/key k])) 2 1))))]
+            (cond
+              (keyword? accounting) (refuse! accounting)
+              (some #(not (contains? terms %)) recipients) (refuse! :storage-acceptance-required)
+              (some (fn [[owner change]]
+                      (and (not= owner (:sender env)) (pos? change)
+                           (> (storage/required change rate) (get terms owner 0))))
+                    delta) (refuse! :storage-acceptance-limit)
+              (seq short) (assoc (refuse! :insufficient-storage) :shortfall (vec (sort short)))
+              (> n max-settlement-datoms) (refuse! :settlement-limit)
+              (> n @settlement-left) {:ok? false :reason :block-settlement-limit :fee 0 :apply []}
+              :else
+              (do (vswap! settlement-left - n)
+                  (vswap! intents into (map (fn [i] [(:sender env) i]) (staking/intents (:tx-data report))))
+                  (update receipt :apply into counters)))))))))
 
-(defn apply-block
-  "Apply one block. Returns `{:stake s :updates u :results [...]}`.
+(defn- checkpoint [db]
+  (when-let [blob (:urd.stake/block-checkpoint (d/entity db [:urd.stake/id :singleton]))]
+    (cbor/decode (crypto/base64->bytes blob) {:instant-type :date})))
 
-  `block` is `{:height h :time t :commit {v {:power p :vote k}} :txs [envelope]}`.
+(defn- checkpoint-form [data]
+  {:urd.stake/id :singleton
+   :urd.stake/block-pending? (nil? (:receipt data))
+   :urd.stake/block-checkpoint (crypto/bytes->base64 (cbor/encode data {:profile :archival}))})
 
-  Deterministic given the same database and the same block, which is the only
-  property that matters here: every validator runs this and must produce the
-  same datoms, the same app-hash, and the same validator-set updates."
-  [conn policy {:keys [height time commit txs]}]
-  (let [{:keys [frames bytes]} (block-frames txs)
-        remaining (volatile! max-preparation-units)
-        settlement-left (volatile! max-settlement-datoms)
+(defn finalized-db
+  "Read the last complete block. Ordinary opens need no history walk. During
+   a partial block, follow at most one commit per settled envelope."
+  [db]
+  (loop [head db left max-envelopes]
+    (if (:urd.stake/block-pending? (d/entity head [:urd.stake/id :singleton]))
+      (let [parents (d/parent-commit-ids head)
+            parent (when (and (pos? left) (= 1 (count parents)))
+                     (d/commit-as-db head (first parents)))]
+        (when-not parent
+          (throw (ex-info "Finalized snapshot unavailable" {:reason :missing-finalized-snapshot})))
+        (recur parent (dec left)))
+      head)))
+
+(defn reconcile-supply
+  "Audit a finalized snapshot against an independently supplied opening supply.
+   Storage reserves are already in liquid balances. Commission is already in
+   outstanding rewards. The audit scans accounts once and runs off the block path."
+  [db genesis-supply]
+  (let [db (finalized-db db)
+        state (load-stake db stake/default-params)
+        liquid (reduce +' 0 (map #(nth % 2) (d/datoms db :aevt :urd.account/balance)))
+        assets {:liquid liquid
+                :staked (reduce +' 0 (map :tokens (vals (:validators state))))
+                :unbonding (reduce +' 0 (map :balance (mapcat val (:unbonding state))))
+                :rewards (reduce +' 0 (map :outstanding (vals (:validators state))))
+                :community (:community state)
+                :unallocated-fees (:total (account/collected-fees db (fees-through db)))}
+        expected (+' genesis-supply (:issued state 0))
+        actual (reduce +' 0 (vals assets))]
+    {:components assets :actual actual :expected expected :difference (-' actual expected)}))
+
+(defn- execute-block! [conn policy {:keys [height time commit]} frames bytes id saved]
+  (let [remaining (volatile! (get saved :remaining max-preparation-units))
+        settlement-left (volatile! (get saved :settlement-left max-settlement-datoms))
         st0 (-> (load-stake @conn (:stake-params policy stake/default-params))
                 (assoc :height height :time time))
 
@@ -502,8 +567,8 @@
         ;;    against the power recorded in the commit we just saw. One block
         ;;    late, exactly as Cosmos does it -- the commit for block N is only
         ;;    known at N+1.
-        since (fees-through @conn)
-        {:keys [total through]} (account/collected-fees @conn since)
+        fees (or (:fees saved) (account/collected-fees @conn (fees-through @conn)))
+        {:keys [total through]} fees
 
         st1 (-> st0
                 stake/mint
@@ -521,9 +586,17 @@
         ;;    boundary authenticated, rather than queried back out of the
         ;;    database afterwards. The sender of an intent is not a field on
         ;;    it -- a field would be one the sender wrote.
-        intents (volatile! [])
+        intents (volatile! (get saved :intents []))
         results
-        (mapv #(apply-envelope! conn policy % remaining settlement-left intents) frames)
+        (reduce (fn [previous frame]
+                  (let [receipt (prepare-envelope conn policy frame remaining settlement-left intents)
+                        results (conj previous (dissoc receipt :apply))]
+                    (when (seq (:apply receipt))
+                      (let [progress {:id id :fees fees :results results :intents @intents
+                                      :remaining @remaining :settlement-left @settlement-left}]
+                        (d/transact conn (conj (vec (:apply receipt)) (checkpoint-form progress)))))
+                    results))
+                (get saved :results []) (subvec frames (count (:results saved))))
 
         ;; 3b. Staking intents, applied in block order against the stake state
         ;;     the transactions just produced. Pure: `apply-intents` reads a
@@ -531,13 +604,22 @@
         ;;     transact, so two validators applying the same block cannot
         ;;     disagree through the database.
         {st2b :state debits :debits intent-results :results}
-        (staking/apply-intents st2 (fn [ns] (:balance (account/account @conn ns) 0))
+        (staking/apply-intents st2 (fn [ns] (storage/spendable @conn ns (:storage-rate policy storage/default-rate)))
                                @intents)
-        _ (when (seq debits)
-            (d/transact conn (staking/debit-tx-data @conn debits)))
+        [matured payouts]
+        (reduce (fn [[st payouts] [delegator validator]]
+                  (let [pair [delegator validator]
+                        [updated amount] (stake/complete-unbonding st delegator validator)
+                        updated (cond-> updated (empty? (get-in updated [:unbonding pair]))
+                                  (update :unbonding dissoc pair))]
+                    [updated (cond-> payouts (pos? amount) (update delegator (fnil + 0) amount))]))
+                [st2b {}] (sort-by pr-str (keys (:unbonding st2b))))
+        movements (merge-with + payouts (update-vals debits -))
+        balances (mapcat (fn [[sender amount]] (account/credit-tx-data @conn sender amount))
+                         (sort-by key movements))
 
         ;; 4. Set changes AFTER everything that can alter stake.
-        st3 (-> st2b
+        st3 (-> matured
                 stake/complete-validator-unbonding
                 stake/apply-set-changes)
 
@@ -558,24 +640,56 @@
                   boundary? (stake/consensus-updates st3)
                   (seq left-by-jailing) left-by-jailing
                   :else [])
-        st4 (assoc (if (seq updates) (stake/commit-set st3) st3)
+        st4 (assoc (update st3 :last-set
+                           (fn [announced]
+                             (reduce (fn [baseline {:keys [id power]}]
+                                       (if (zero? power) (dissoc baseline id) (assoc baseline id power)))
+                                     announced updates)))
                    :last-validator-updates (vec (sort-by (comp pr-str :id) updates)))]
 
-    (d/transact conn (save-stake-tx-data @conn st4 through))
+    (let [receipt {:updates updates :results results :intents intent-results
+                   :block-usage {:envelopes (count frames) :bytes bytes
+                                 :preparation-units (- max-preparation-units @remaining)
+                                 :settlement-datoms (- max-settlement-datoms @settlement-left)}}
+          forms (into (conj (save-stake-tx-data @conn st4 through)
+                            (checkpoint-form {:id id :height height :receipt receipt}))
+                      balances)]
+      (when (:check-conservation? policy true)
+        (conservation/assert! (:db-after (d/with @conn forms))))
+      (d/transact conn forms)
+      (assoc receipt :stake st4))))
 
-    ;; 6. The properties that must never be false, over the state we just
-    ;;    wrote. This THROWS on violation and the throw must not be caught:
-    ;;    see `skuld.conservation` on why a broken conservation law is a
-    ;;    node that should stop rather than a transaction to refuse.
-    ;;
-    ;;    Off is possible and is not the default. A node that skips them is
-    ;;    faster and will build silently on wrong state, which is the trade
-    ;;    Cosmos makes explicit by putting its equivalents behind a crisis
-    ;;    module rather than deleting them.
-    (when (:check-conservation? policy true)
-      (conservation/assert! @conn))
+(defn- initialize-storage! [conn]
+  (when-not (:urd.stake/storage-initialized (d/entity @conn [:urd.stake/id :singleton]))
+    (let [totals (storage/recompute @conn)]
+      (d/transact conn (into [{:urd.stake/id :singleton :urd.stake/storage-initialized true}]
+                             (for [[owner used] (sort totals)]
+                               {:urd.account/key owner :urd.account/storage-bytes used}))))))
 
-    {:stake st4 :updates updates :results results :intents intent-results
-     :block-usage {:envelopes (count frames) :bytes bytes
-                   :preparation-units (- max-preparation-units @remaining)
-                   :settlement-datoms (- max-settlement-datoms @settlement-left)}}))
+(defn apply-block
+  "Apply one decided block on the validator's single-writer connection.
+   Each envelope settlement checkpoints its receipt, budgets and staking intents
+   atomically. Redelivery resumes an interrupted block or returns the last
+   completed result. Staking, balance movements and height finalize together."
+  [conn policy {:keys [height time commit txs] :as block}]
+  (let [{:keys [frames bytes]} (block-frames txs)
+        id (crypto/bytes->hex (byte-array (hasch/edn-hash
+                                          [(wire/encode-envelope
+                                            (select-keys policy [:chain :schedule :storage-rate :epoch-length
+                                                                 :stake-params :application-id]))
+                                           height time commit frames])))]
+    (locking conn
+      (initialize-storage! conn)
+      (let [saved (checkpoint @conn)]
+        (cond
+          (and (= id (:id saved)) (:receipt saved))
+          (assoc (:receipt saved) :stake (load-stake @conn (:stake-params policy stake/default-params)))
+
+          (and saved (nil? (:receipt saved)) (not= id (:id saved)))
+          (throw (ex-info "Finish the interrupted block before applying another"
+                          {:reason :pending-block}))
+
+          (and (:height saved) (<= height (:height saved)))
+          (throw (ex-info "Conflicting or obsolete block height" {:reason :block-height :height height}))
+
+          :else (execute-block! conn policy block frames bytes id (when (= id (:id saved)) saved)))))))

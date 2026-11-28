@@ -60,7 +60,8 @@
   only question is whether a test finds out or a chain halt does. `recompute`
   and `audit` exist for that, and are meant to be run in tests and by
   operators, not merely to exist."
-  (:require [datahike.api :as d]
+  (:require [skuld.transaction :as transaction]
+            [datahike.api :as d]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.ownership :as own]))
 
@@ -81,103 +82,75 @@
   lets state grow for free."
   64)
 
-(defn value-bytes
-  "A deterministic size for a datom's value.
-
-  Deterministic is the requirement, not accurate: every validator must agree.
-  `pr-str` is identical everywhere for the value types datahike stores."
-  [v]
-  (cond
-    (string? v) (count v)
-    (nil? v)    0
-    :else       (count (pr-str v))))
+(def value-bytes transaction/value-bytes)
 
 (defn datom-bytes [datom]
-  (+ per-datom-overhead (value-bytes (nth datom 2))))
+  (+ per-datom-overhead (transaction/value-bytes (nth datom 2))))
 
-(defn- key-of
-  "The account key hex an owner ref points at."
-  [db owner-eid]
-  (ffirst (d/q [:find '?k :where [owner-eid :urd.account/key '?k]] db)))
+(defn- payer [db dt]
+  (let [[e a] dt
+        ns* (namespace a)]
+    (cond
+      (authz/key-namespace? ns*) ns*
+      (= ns* "invariant")
+      (let [row (d/entity db e)]
+        (some-> (or (:invariant/guard-target row) (:invariant/guarded-attribute row)) namespace))
+      (not (own/protocol-attribute? a))
+      (some-> (:urd/owner (d/entity db e)) :urd.account/key)
+      ;; Built-in applications under invariant.* can write unowned protocol
+      ;; rows. Attribute each fact to the signer of its creating transaction.
+      (and ns* (.startsWith ^String ns* "invariant."))
+      (let [fact (first (d/datoms db :eavt e a (nth dt 2)))]
+        (when fact (:urd/sender (d/entity db (nth fact 3))))))))
 
-(defn- owner-index
-  "Entity -> account key, resolved from `db` AND from owner assignments made
-  by `datoms` themselves.
+(defn- account-bytes [usage db dt sign]
+  (if-let [owner (payer db dt)]
+    (update usage owner (fnil + 0) (* sign (datom-bytes dt)))
+    usage))
 
-  Both halves are needed. A pre-existing row's owner is only in the database;
-  a row created by this very transaction has its owner assigned in the
-  transaction, so a lookup against `:db-before` finds nothing and the bytes
-  would be charged to nobody -- silently free storage for every new row."
-  [db datoms]
-  (reduce (fn [acc datom]
-            (if (and (= own/owner-attr (nth datom 1)) (true? (nth datom 4)))
-              (if-let [k (key-of db (nth datom 2))]
-                (assoc acc (nth datom 0) k)
-                acc)
-              acc))
-          {}
-          datoms))
-
-(defn charged-to
-  "Which account a datom's bytes count against.
-
-  Namespace first, row owner second, and `fallback` -- the transaction's
-  sender -- last. See the namespace docstring on why the first two are the
-  half NEAR could not express.
-
-  The fallback is not a nicety. Returning nil for an unowned row meant those
-  bytes were charged to NOBODY and skipped entirely, which is unbounded free
-  state growth: exactly the failure this namespace exists to prevent. NEAR has
-  no equivalent gap because every byte lives in some account's subtree by
-  construction; here a row without an owner is representable, so somebody has
-  to pay for it and the writer is the only defensible answer."
-  [db assigned fallback datom]
-  (let [attr (nth datom 1)
-        ns*  (namespace attr)]
-    (if (authz/key-namespace? ns*)
-      ns*
-      (or (get assigned (nth datom 0))
-          (when-let [owner (ffirst (d/q [:find '?o :where [(nth datom 0) own/owner-attr '?o]] db))]
-            (key-of db owner))
-          fallback))))
+(def max-transfer-datoms 1024)
 
 (defn usage-delta
-  "Byte change per account produced by `report`, as `{account delta}`.
+  "Price added and removed facts under the payer in their respective snapshots.
+   For changes to an existing row owner, reattribute retained shared facts too."
+  [{:keys [db-before db-after tx-data]}]
+  (let [transferred (into #{} (comp (filter #(= own/owner-attr (nth % 1)))
+                                    (map first)
+                                    (filter #(:urd/owner (d/entity db-before %))))
+                          tx-data)
+        usage (reduce (fn [acc dt]
+                        (cond
+                          (contains? transferred (nth dt 0)) acc
+                          (nth dt 4) (account-bytes acc db-after dt 1)
+                          :else (account-bytes acc db-before dt -1)))
+                      {} tx-data)]
+    (let [remaining (volatile! max-transfer-datoms)
+          charge (fn [acc db dt sign]
+                   (when (neg? (vswap! remaining dec))
+                     (throw (ex-info "Ownership transfer exceeds the storage scan limit"
+                                     {:reason :storage-transfer-limit})))
+                   (account-bytes acc db dt sign))]
+      (reduce (fn [acc eid]
+                (let [prior (reduce #(charge %1 db-before %2 -1) acc (d/datoms db-before :eavt eid))
+                      unowned? (nil? (:urd/owner (d/entity db-after eid)))]
+                  (reduce (fn [totals dt]
+                            (let [attr (nth dt 1)]
+                              (when (and unowned? (not (authz/key-namespace? (namespace attr)))
+                                         (not (own/protocol-attribute? attr)))
+                                (throw (ex-info "Shared facts require a storage payer" {:reason :unowned-storage})))
+                              (charge totals db-after dt 1)))
+                          prior (d/datoms db-after :eavt eid))))
+              usage (sort transferred)))))
 
-  Additions add, retractions subtract, and BOTH use the same expression --
-  that symmetry is what makes release exact, with no rounding drift between
-  the two directions. Attribution resolves against `:db-before` plus the
-  transaction's own owner assignments, so a row created and a row retracted
-  are both charged to somebody."
-  ([report] (usage-delta report nil))
-  ([report fallback]
-   (let [before   (:db-before report)
-         datoms   (:tx-data report)
-         assigned (owner-index before datoms)]
-     (reduce (fn [acc datom]
-               (if-let [who (charged-to before assigned fallback datom)]
-                 (update acc who (fnil + 0)
-                         (if (true? (nth datom 4))
-                           (datom-bytes datom)
-                           (- (datom-bytes datom))))
-                 acc))
-             {}
-             datoms))))
+(defn transfer-recipients [{:keys [db-after tx-data]} sender]
+  (into #{} (comp (filter #(and (= :urd/owner (nth % 1)) (nth % 4)))
+                  (map #(or (:urd.account/key (d/entity db-after (nth % 2))) ::unknown))
+                  (remove #{sender})) tx-data))
 
 (defn recompute
-  "Byte usage for every account, derived from the database itself.
-
-  The ground truth the incrementally-maintained counter is checked against.
-  NEAR ships the equivalent (`compute_storage_usage`) plus a delta tool, and
-  needed both."
-  ([db] (recompute db nil))
-  ([db fallback]
-   (reduce (fn [acc datom]
-             (if-let [who (charged-to db {} fallback datom)]
-               (update acc who (fnil + 0) (datom-bytes datom))
-               acc))
-           {}
-           (d/datoms db :eavt))))
+  "Recompute current application and guard storage from a finalized database."
+  [db]
+  (reduce #(account-bytes %1 db %2 1) {} (d/datoms db :eavt)))
 
 (defn audit
   "Accounts whose recorded usage disagrees with the recomputed truth.
@@ -196,30 +169,20 @@
 (defn required
   "Tokens `account` must hold to cover `bytes`."
   ([bytes] (required bytes default-rate))
-  ([bytes rate] (* (max 0 bytes) rate)))
+  ([bytes rate] (*' (max 0 bytes) rate)))
 
-(defn covered?
-  "Does `balance` cover `bytes` of residency?
+(defn recorded [db owner]
+  (or (:urd.account/storage-bytes (d/entity db [:urd.account/key owner])) 0))
 
-  Bonded stake counts toward the requirement, following NEAR: staking your
-  tokens must not cost you your data, or the two incentives fight."
-  ([balance bytes] (covered? balance 0 bytes default-rate))
-  ([balance bonded bytes rate]
-   (>= (+ balance bonded) (required bytes rate))))
+(defn spendable [db owner rate]
+  (let [acct (d/entity db [:urd.account/key owner])]
+    (- (:urd.account/balance acct 0) (required (recorded db owner) rate))))
 
 (defn check
-  "Accounts left under-funded by a transaction, as `{account shortfall}`.
-
-  A POST-condition, evaluated after every effect of the transaction, never
-  per-datom: a transaction must be free to grow and shrink internally, and
-  only its net result has to be affordable. NEAR checks per-receipt for the
-  same reason, and rolls the whole receipt back on failure.
-
-  Empty means the transaction is affordable and may be applied."
-  [{:keys [balances bonded usage rate] :or {bonded {} rate default-rate}}]
+  "Return collateral shortfalls. Only the post-settlement liquid balance counts."
+  [{:keys [balances usage rate] :or {rate default-rate}}]
   (into {}
-        (for [[account bytes] usage
-              :let [have (+ (get balances account 0) (get bonded account 0))
-                    need (required bytes rate)]
-              :when (< have need)]
-          [account (- need have)])))
+        (for [[owner bytes] usage
+              :let [short (- (required bytes rate) (get balances owner 0))]
+              :when (pos? short)]
+          [owner short])))

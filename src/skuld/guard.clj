@@ -11,6 +11,8 @@
 (def schema
   [{:db/ident :invariant/guarded-attribute :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+   {:db/ident :invariant/guard-target :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/one}
    {:db/ident :invariant/current-guard :db/valueType :db.type/ref
     :db/cardinality :db.cardinality/one}
    {:db/ident :invariant/guard-digest :db/valueType :db.type/string
@@ -61,7 +63,7 @@
                 (byte-array (hasch/edn-hash [:skuld/guard-revision guards replaces
                                              (true? immutable?) program])))]
     {:guard-digest digest
-     :tx-data [(cond-> (assoc program :db/id "guard-revision"
+     :tx-data [(cond-> (assoc program :db/id "guard-revision" :invariant/guard-target guards
                               :invariant/guard-digest digest :invariant/immutable? (true? immutable?))
                  replaces (assoc :invariant/previous-digest replaces))
                {:invariant/guarded-attribute guards :invariant/current-guard "guard-revision"}]}))

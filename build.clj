@@ -44,6 +44,12 @@
     (println "JAR created:" jf)))
 
 (defn deploy [_]
+  (let [unpublished (for [[lib coord] (:libs @basis)
+                          :when (and (:git/sha coord) (contains? (set (:parents coord)) []))]
+                      lib)]
+    (when (seq unpublished)
+      (throw (ex-info "Release direct dependencies with Maven coordinates before publishing Skuld"
+                      {:dependencies (vec (sort unpublished))}))))
   (jar nil)
   (dd/deploy {:installer :remote
               :artifact (jar-file)

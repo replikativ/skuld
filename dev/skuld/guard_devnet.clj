@@ -5,13 +5,12 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [datahike.api :as d]
-            [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
             [skuld.wire :as wire]
             [skuld.guard :as guard]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
-            [skuld.validator :as wallet]
+            [skuld.client :as client]
             [superv.async :refer [S <??]]
             [urd.consensus.algorithms.tendermint :as tm]
             [urd.consensus.attest :as attest]
@@ -92,14 +91,10 @@
   (let [sender (:ns id)
         level (keyword sender "level")
         registration (demo-registration level)
-        sign-envelope (fn [nonce data digest]
-                        (merge data {:chain chain :sender sender :nonce nonce
-                                     :public-key (crypto/bytes->base64 (:public id))
-                                     :signature (crypto/bytes->base64 (<!! (sign/sign (:private id) digest)))}))
-        write-tx (fn [nonce ops]
-                   (sign-envelope nonce {:tx-data ops :fuel 16} (authz/tx-digest chain sender nonce ops 16)))
+        transport #(update % :public-key crypto/bytes->base64)
+        write-tx (fn [nonce ops] (transport (client/sign-write id chain nonce ops 16)))
         valid (write-tx 2 [{:db/id "new" level 7}])]
-    [(sign-envelope 1 {:registration registration} (guard/registration-digest chain sender 1 registration))
+    [(transport (client/sign-guard id chain 1 registration))
      valid (write-tx 3 [{:db/id "new" level -4}])
      (write-tx 4 [[:db/retract [level 7] level 7]]) valid]))
 
@@ -133,7 +128,7 @@
   (let [txs (mapv #(update % :public-key crypto/base64->bytes) (parse-batch batch 16384 16))
         result (block/apply-block c {:chain chain} {:height (inc height) :time (* 1000 (inc height))
                                                     :commit {} :txs txs})]
-    (mapv #(select-keys % [:ok? :reason :fee :fuel :guards]) (:results result))))
+    (mapv #(select-keys % [:ok? :reason :fee :fuel :guards :guard-digest]) (:results result))))
 
 (defn state [c genesis]
   (let [sender (authz/namespace-for genesis)]
@@ -161,7 +156,7 @@
    nil history))
 
 (defn client! [dir]
-  (let [id (wallet/new-identity)
+  (let [id (client/signer (client/new-identity))
         genesis (:genesis id)
         chain (random-uuid)
         [registration & writes] (envelopes id chain)
