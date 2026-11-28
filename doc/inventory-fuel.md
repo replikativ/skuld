@@ -168,8 +168,13 @@ ten bolts into transit, attempts an invalid cross-commodity transfer, runs
 out of fuel receiving the bolts, and retries successfully with six units.
 Only the two successful moves create journal entries.
 
-The client replays after priming query parsing and lookup paths; a fresh
-third JVM repeats the replay without priming. Each checks Ed25519 quorum
+The client replays from memory after priming query and lookup paths. Fresh
+JVMs repeat the same certified history in cold memory and on two file stores.
+Each file store is seeded at genesis, closed and reopened before replay. The
+runner checks that both EAVT and AVET use the requested branching factor
+(512 or 16). These fixtures use unbuffered persistent sets on the JVM.
+
+Every replay checks Ed25519 quorum
 certificates from genesis against the local committee, re-executes the exact
 signed commands, and compares all receipts, account reads, stock and journals.
 Every comparison uses the same activated digest and per-stage fuel counts.

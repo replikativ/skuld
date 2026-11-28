@@ -9,7 +9,8 @@
             [skuld.ledger.authz :as authz]
             [skuld.stock :as stock]
             [skuld.validator :as wallet]
-            [urd.crypto :as crypto]))
+            [urd.crypto :as crypto])
+  (:import [org.replikativ.persistent_sorted_set PersistentSortedSet]))
 
 (def restricted-account-program
   (assoc stock/match-program :query
@@ -19,9 +20,15 @@
            [?account :invariant.stock/account-key ?restricted]
            [(= ?key ?restricted)]]))
 
-(defn open-ledger [genesis]
-  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? false}
-        owner (authz/namespace-for (:owner genesis))]
+(defn- ledger-config [dir fanout]
+  {:store (if fanout
+            {:backend :file :id (random-uuid) :path (str dir "/ledger-" fanout)}
+            {:backend :memory :id (random-uuid)})
+   :index-config {:branching-factor (or fanout 512) :diff-buf-size 0}
+   :schema-flexibility :write :keep-history? false})
+
+(defn- create-ledger [genesis cfg]
+  (let [owner (authz/namespace-for (:owner genesis))]
     (d/create-database cfg)
     (let [db (d/connect cfg)]
       (doseq [s [account/schema block/schema stock/schema]] (d/transact db s))
@@ -38,6 +45,9 @@
       (d/transact db (mapv (fn [i] {:invariant.stock/account-key (str "restricted-" i)
                                     :invariant.stock/account-commodity :nuts}) (range 40)))
       db)))
+
+(defn open-ledger [genesis]
+  (create-ledger genesis (ledger-config nil nil)))
 
 (defn valid-batch? [genesis chain body]
   (and (stock/bounded-text? body 32768)
@@ -128,11 +138,18 @@
     (when (or (<= 9 n 12) (<= 15 n 16))
       (net/ensure! (= fuel (reduce + (vals events))) "Incomplete metering receipt"))))
 
-(defn replay! [dir warm?]
+(defn replay! [dir warm? fanout]
   (let [{:keys [genesis chain]} (net/receive! dir "genesis")
         committee (update-vals (net/receive! dir "committee") crypto/base64->bytes)
-        db (open-ledger genesis)]
+        cfg (ledger-config dir fanout)
+        seeded (create-ledger genesis cfg)
+        db (if fanout (do (d/release seeded) (d/connect cfg)) seeded)]
     (try
+      (when fanout
+        (doseq [idx [:eavt :avet]]
+          (let [root (get @db idx)]
+            (net/ensure! (= fanout (.branchingFactor (.-_settings ^PersistentSortedSet root)))
+                         (str "Unexpected branching factor for " idx)))))
       (when warm?
         (dotimes [_ 8]
           (d/q (:query stock/program) @db [[0 :bolts :source -10] [1 :bolts :transit 10]])
@@ -165,7 +182,9 @@
           (net/ensure! (= 2 (count journal)) "Refused movements reached the journal")
           (net/ensure! (= {:publisher {:balance 995000 :nonce 5} :owner {:balance 998000 :nonce 2}
                            :operator {:balance 988622 :nonce 11}} accounts) "Fee settlement mismatch")
-          (println (if warm? "Warm" "Cold") "independent replay verified" accounts stock)))
+          (println (if fanout (str "Reopened file store, branching factor " fanout)
+                       (if warm? "Warm memory" "Cold memory"))
+                   "independent replay verified" accounts stock)))
       (finally (d/release db)))))
 
 (defn client! [dir]
@@ -180,12 +199,12 @@
           (check-outcomes! n results)
           (println "Request" n results))))
     (net/publish! dir "stop" true)
-    (replay! dir true)))
+    (replay! dir true nil)))
 
-(defn -main [role dir]
+(defn -main [role dir & [fanout]]
   (case role
     "client" (client! dir)
-    "replay" (replay! dir false)
+    "replay" (replay! dir false (some-> fanout parse-long))
     "validators" (net/run-validators! dir {:open-ledger open-ledger :demo-batch? valid-batch?
                                           :apply-value! apply-value! :state snapshot}))
   (shutdown-agents)

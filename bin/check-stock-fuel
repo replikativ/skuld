@@ -25,3 +25,6 @@ fi
 wait "$pid"
 pid=
 "${run[@]}" replay "$dir"
+for fanout in 512 16; do
+  "${run[@]}" replay "$dir" "$fanout"
+done
