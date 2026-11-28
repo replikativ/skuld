@@ -2,6 +2,7 @@
   (:require [clojure.core.async :refer [<!!]]
             [clojure.edn :as edn]
             [datahike.api :as d]
+            [datahike.experimental.contract :as contract]
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
             [skuld.guard-devnet :as net]
@@ -13,12 +14,14 @@
   (:import [org.replikativ.persistent_sorted_set PersistentSortedSet]))
 
 (def restricted-account-program
-  (assoc stock/match-program :query
+  (assoc stock/match-program :meter contract/version-2 :query
          '[:find ?leg :in $ $delta
            :where [$delta ?leg ?key ?commodity]
            [?account :invariant.stock/account-commodity ?commodity]
            [?account :invariant.stock/account-key ?restricted]
-           [(= ?key ?restricted)]]))
+           [(= ?key ?restricted)]
+           (or-join [?leg ?neighbor] [(inc ?leg) ?neighbor] [(dec ?leg) ?neighbor])
+           [(> ?neighbor ?leg)]]))
 
 (defn- ledger-config [dir fanout]
   {:store (if fanout
@@ -105,7 +108,7 @@
      [(post 8 [["missing" :bolts]] 7)]
      [(envelope publisher chain 4 {:op :publish :program restricted-account-program})]
      [(envelope operator chain 9 (assoc install :digest (stock/program-digest restricted-account-program)))]
-     [(envelope operator chain 10 {:op :post :resource (:ns operator) :postings [["restricted-39" :nuts]] :fuel 204})]
+     [(envelope operator chain 10 {:op :post :resource (:ns operator) :postings [["restricted-39" :nuts]] :fuel 212})]
      [(envelope operator chain 11 {:op :post :resource (:ns operator) :postings [["restricted-39" :nuts]] :fuel 100})]
      [(envelope publisher chain 5 {:op :publish :program
                                    (update stock/match-program :query conj '[(odd? ?leg)])})]]))
@@ -117,7 +120,7 @@
                        [[nil 6 1006]] [[nil nil 1000]] [[nil nil 1000]] [[nil 26 1026]]
                        [[:invariant-violated 13 1013]] [[:out-of-fuel 5 1005]]
                        [[:invariant-violated 7 1007]] [[nil nil 1000]] [[nil nil 1000]]
-                       [[:invariant-violated 204 1204]] [[:out-of-fuel 100 1100]] [[:invalid-program nil 1000]]] (dec n))]
+                       [[:invariant-violated 212 1212]] [[:out-of-fuel 100 1100]] [[:invalid-program nil 1000]]] (dec n))]
     (net/ensure! (= expected outcomes) (str "Unexpected stock receipts " outcomes))
     (when (<= 3 n 6)
       (let [{:keys [contract events]} (first results)]
@@ -132,7 +135,7 @@
     (when (<= 13 n 16)
       (net/ensure! (= (stock/program-digest restricted-account-program) contract) "Published guard changed"))
     (when (= n 15)
-      (net/ensure! (= [40 1] ((juxt :predicate :project) events)) "Join cardinality changed"))
+      (net/ensure! (= [42 1 2 2 2] ((juxt :predicate :project :branch :function :union) events)) "Join cardinality changed"))
     (when (= n 17)
       (net/ensure! (= '[(odd? ?leg)] (:clause (first results))) "Missing rejected clause"))
     (when (or (<= 9 n 12) (<= 15 n 16))
@@ -181,7 +184,7 @@
           (net/ensure! (= [(pr-str [["fasteners" :bolts] ["general" :nuts]])] postings) "Rejected postings reached ledger")
           (net/ensure! (= 2 (count journal)) "Refused movements reached the journal")
           (net/ensure! (= {:publisher {:balance 995000 :nonce 5} :owner {:balance 998000 :nonce 2}
-                           :operator {:balance 988622 :nonce 11}} accounts) "Fee settlement mismatch")
+                           :operator {:balance 988614 :nonce 11}} accounts) "Fee settlement mismatch")
           (println (if fanout (str "Reopened file store, branching factor " fanout)
                        (if warm? "Warm memory" "Cold memory"))
                    "independent replay verified" accounts stock)))

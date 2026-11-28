@@ -74,7 +74,9 @@
 (defn- bounded-publication? [{:keys [language meter reads query accept] :as code}]
   (and (map? code) (= 5 (count code))
        (= #{:language :meter :reads :query :accept} (set (keys code)))
-       (= contract/version meter) (vector? reads) (<= (count reads) 2)
+       (or (= contract/version meter)
+           (and (= :skuld/posting-guard-v2 language) (= contract/version-2 meter)))
+       (vector? reads) (<= (count reads) 2)
        (every? readable-stock-attrs reads) (= (count reads) (count (set reads)))
        (or (and (= :skuld/posting-guard-v2 language) (= :no-violations accept))
            (and (= :skuld/stock-transfer-v2 language) (= :every-sum-zero accept)))
@@ -83,7 +85,7 @@
 (defn admit-posting-program [code]
   (when-not (and (bounded-publication? code) (= :skuld/posting-guard-v2 (:language code)))
     (throw (ex-info "Unsupported posting program declaration" {:error :contract/unsupported})))
-  (contract/admit (:query code) (set (:reads code)) 3 (into {} (map (juxt :db/ident identity)) schema)))
+  (contract/admit (:meter code) (:query code) (set (:reads code)) 3 (into {} (map (juxt :db/ident identity)) schema)))
 
 (defn slot [resource sku site] (pr-str [resource sku site]))
 (defn publication [author code-id]
@@ -159,7 +161,7 @@
                              (.endsWith ^String (:invariant.stock/match-import binding) (str "/" id)))
                 (throw (ex-info "Installed posting guard disagrees with its pinned digest" {})))
             rows (mapv (fn [i [account commodity]] [i account commodity]) (range) postings)
-            result (contract/execute (:query code) (set (:reads code)) 3 db rows fuel)
+            result (contract/execute (:meter code) (:query code) (set (:reads code)) 3 db rows fuel)
             receipt {:contract id :fuel (:used result) :events (:events result)}]
         (cond
           (not= :ok (:status result)) (assoc receipt :reason (:status result))

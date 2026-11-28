@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` at commit `7aaca062` (includes Datahike #1199).
+named `datahike-fuel-1958` at commit `ec81c7b0` (includes Datahike #1199).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
@@ -19,15 +19,19 @@ clojure -Sdeps '{:paths ["src" "dev" "test-stock" "../datahike-fuel-1958/src"]}'
 | --- | --- | --- |
 | Signed value guard v1 | A scalar find on `?value` with one of `< <= = >= >` and one signed integer bound | Newly asserted values of the guarded attribute. The host stores the operator and bound. |
 | Stock transfer v2 | The fixed grouped sum shown below, with one conserved total per commodity | Four columns per proposed leg. The host checks conservation and resulting balances. |
-| Posting guard v2 | A publisher-supplied contract-v1 relation query. Any result row refuses the posting. | Three columns per posting: leg index, account key and posted commodity. Reads must be declared and are limited to account key and account commodity. |
+| Posting guard v2 | A publisher-supplied relation query under the signed contract-v1 or contract-v2 meter. Any result row refuses the posting. | Three columns per posting: leg index, account key and posted commodity. Reads must be declared and are limited to account key and account commodity. |
 | Trusted genesis invariant | Kontor-compatible four-source transition query | Genesis configuration supplies the code. This evaluator has a separate trust and accounting model. |
 
 The experimental posting guard is the extensible metered entry point.
+Set `:meter :datahike/contract-v2` to export bindings from an `or-join`
+or bind a fresh variable with checked `inc` or `dec`. The event receipt
+counts function calls and branch result candidates, including duplicates.
+Both the published digest and the signature cover the selected meter.
 Publishers may use indexed joins, comparisons, local negation, disjunction
 and grouped projection within the declared read set. The host supplies
 the signed input relation and applies the result. Publishing a guard does
 not grant read access to arbitrary ledger attributes. See the
-[Datahike grammar and event schedule](https://github.com/replikativ/datahike/blob/7aaca062/doc/contract-datalog.md)
+[Datahike grammar and event schedule](https://github.com/replikativ/datahike/blob/ec81c7b0/doc/contract-datalog.md)
 and [Skuld value-guard registration](invariants.md).
 
 ## What is signed
@@ -141,7 +145,9 @@ negation and indexed joins. The validator drill obtains these receipts:
 | Unknown account | 7 | 1,007 |
 
 A second publisher-defined query reads 40 account candidates, projects one
-violating leg, and consumes 204 units. Repeating it with 100 units stops
+violating leg, and consumes 212 units. This v2 fixture computes two
+neighboring leg numbers in separate branches and selects the greater one.
+Its receipt includes two branch, two function and two union events. Repeating it with 100 units stops
 during the join. Both refusals preserve the journal. Four validators and
 independent warm and cold replays check the receipts and final ledger state.
 

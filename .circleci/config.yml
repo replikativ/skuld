@@ -23,7 +23,7 @@ jobs:
           name: Check metered contract admission and signed replay
           command: |
             git init ../datahike-fuel-1958
-            git -C ../datahike-fuel-1958 fetch --depth=1 https://github.com/replikativ/datahike.git 7aaca0629e9f6a5a4c7d04bceece1c5fe85cbb56
+            git -C ../datahike-fuel-1958 fetch --depth=1 https://github.com/replikativ/datahike.git ec81c7b063b1c330534a0a2e6a639df82487cdd0
             git -C ../datahike-fuel-1958 checkout --detach FETCH_HEAD
             clojure -Sdeps '{:paths ["src" "dev" "test-stock" "../datahike-fuel-1958/src"]}' -M:test -d test-stock -n skuld.inventory-test
             bin/check-stock-fuel
