@@ -5,6 +5,8 @@
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
             [skuld.guard :as guard]
+            [skuld.staking :as staking]
+            [skuld.wire :as wire]
             [skuld.transaction :as transaction]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.account :as account]
@@ -62,6 +64,24 @@
    (signed id chain nonce {:tx-data forms} (authz/tx-digest chain (:ns id) nonce forms)))
   ([id chain nonce forms fuel]
    (signed id chain nonce {:tx-data forms :fuel fuel} (authz/tx-digest chain (:ns id) nonce forms fuel))))
+
+(defn fund-account
+  "Send existing liquid funds to a Netz identity and initialize its account on first receipt."
+  [payer chain nonce genesis amount]
+  (sign-write payer chain nonce
+              [{:db/id "fund" :urd.stake.intent/op :fund-account :urd.stake.intent/amount amount
+                :urd.stake.intent/recipient-genesis (crypto/bytes->base64 (wire/encode-envelope genesis))}]))
+
+(defn register-validator
+  "Sign a staking registration with the operator wallet and prove control of its online vote key."
+  [operator chain nonce vote-keypair commission-num commission-den]
+  (let [owner (:ns operator)
+        key (crypto/bytes->base64 (:public vote-keypair))
+        proof (<!! (sign/sign (:private vote-keypair) (staking/consensus-key-bytes chain owner key)))]
+    (sign-write operator chain nonce
+                [{:db/id "register" :urd.stake.intent/op :create-validator :urd.stake.intent/validator owner
+                  :urd.stake.intent/consensus-key key :urd.stake.intent/key-proof (crypto/bytes->base64 proof)
+                  :urd.stake.intent/commission-num commission-num :urd.stake.intent/commission-den commission-den}])))
 
 (defn sign-guard
   "Sign a complete registration. Set :replaces to the confirmed digest for replacement."

@@ -57,7 +57,14 @@
   keying delegations by it therefore costs nothing and gives every delegation
   an owner the protocol can already authenticate. `skuld.ledger.stake` keeps
   delegator ids opaque, so it needs no change to accept them."
-  (:require [skuld.ledger.stake :as stake]))
+  (:require [clojure.core.async :refer [<!!]]
+            [netz.identity :as identity]
+            [org.replikativ.geheimnis.sign :as sign]
+            [skuld.ledger.authz :as authz]
+            [skuld.wire :as wire]
+            [urd.crypto :as crypto]
+            [urd.wire :as uw]
+            [skuld.ledger.stake :as stake]))
 
 (def schema
   [{:db/ident :urd.stake.intent/op
@@ -76,6 +83,9 @@
    ;; where exact rationals are free. Two longs reconstruct it exactly and
    ;; survive a digest, which a `Ratio` does not -- `hasch/edn-hash` has no
    ;; coercion for one.
+   {:db/ident :urd.stake.intent/recipient-genesis :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.intent/consensus-key :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.stake.intent/key-proof :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
    {:db/ident :urd.stake.intent/commission-num
     :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}
@@ -92,7 +102,7 @@
   whole state machine of its own. Undelegate-then-delegate is the same thing
   at the cost of an unbonding period, and adding the fast path before the slow
   one works is how the hard part gets skipped."
-  #{:create-validator :delegate :undelegate :withdraw-rewards :withdraw-commission :unjail})
+  #{:fund-account :create-validator :delegate :undelegate :withdraw-rewards :withdraw-commission :unjail})
 
 (defn intents
   "The intents in `datoms`, as maps, in a deterministic order.
@@ -143,14 +153,51 @@
         ;; failing on a rounding difference the sender cannot see.
         (min held (max (bigint 1) want))))))
 
+(defn consensus-key-bytes [chain owner key]
+  (uw/signing-bytes {:kind :skuld/validator-key :chain chain :owner owner :public-key key}))
+
+(defn- proven-key? [chain sender key proof]
+  (try
+    (and chain (string? key) (= 43 (count key)) (string? proof) (= 86 (count proof))
+         (let [public (crypto/base64->bytes key)]
+           (and (= 32 (alength public)) (= key (crypto/bytes->base64 public))
+                (true? (<!! (sign/verify public (consensus-key-bytes chain sender key)
+                                         (crypto/base64->bytes proof)))))))
+    (catch Exception _ false)))
+
+(defn- decode-genesis [encoded]
+  (try
+    (when (wire/bounded-text? encoded 4096)
+      (let [g (wire/decode-frame (crypto/base64->bytes encoded) 3072)]
+        (when (and (identity/genesis? g)
+                   (= #{:netz/version :netz/rotation-keys :netz/rotation-threshold
+                        :netz/operational-keys :netz/revocation-commit} (set (keys g)))
+                   (every? #(re-matches #"[0-9a-f]{64}" %)
+                           (concat (:netz/rotation-keys g) (:netz/operational-keys g)
+                                   [(:netz/revocation-commit g)])))
+          (into (sorted-map) g))))
+    (catch Exception _ nil)))
+
 (defn- apply-one
   "Apply one intent. Returns `{:state s :ok? bool :reason kw :debit n :credit n}`.
 
   Never throws. Everything here arrived over the wire."
-  [state balance-of sender {:urd.stake.intent/keys [op validator amount] :as intent}]
+  [state balance-of sender {:urd.stake.intent/keys [op validator amount recipient-genesis consensus-key key-proof] :as intent}
+   {:keys [chain require-consensus-key? liquid-balance]}]
   (let [refuse (fn [reason] {:state state :ok? false :reason reason})]
     (cond
       (not (contains? ops op)) (refuse :unknown-op)
+      (= op :fund-account)
+      (if-let [g (decode-genesis recipient-genesis)]
+        (let [recipient (authz/namespace-for g)]
+          (cond
+            (not (and (int? amount) (pos? amount))) (refuse :bad-amount)
+            (< (balance-of sender) amount) (refuse :insufficient-balance)
+            (and (not= sender recipient)
+                 (> (+' (liquid-balance recipient) amount) Long/MAX_VALUE)) (refuse :balance-overflow)
+            :else {:state state :ok? true :debit amount :recipient recipient
+                   :genesis g}))
+        (refuse :invalid-genesis))
       (not (string? validator)) (refuse :no-validator)
 
       :else
@@ -168,7 +215,10 @@
           ;; there: `urd.consensus.attest` holds the vote key and knows
           ;; nothing about accounts.
           (not= validator sender) (refuse :not-your-namespace)
-          :else {:state (stake/create-validator state validator (commission-of intent))
+          (and (or require-consensus-key? consensus-key key-proof)
+               (not (proven-key? chain sender consensus-key key-proof))) (refuse :invalid-consensus-key)
+          :else {:state (cond-> (stake/create-validator state validator (commission-of intent))
+                          consensus-key (assoc-in [:validators validator :consensus-key] consensus-key))
                  :ok? true})
 
         :withdraw-rewards
@@ -228,29 +278,35 @@
   balance movements the caller must transact -- this namespace does not touch
   the database, so that the whole of it stays a pure function of state and
   requests, which is what makes two validators applying the same block agree."
-  [state balance-of pairs]
-  (reduce (fn [{:keys [state debits results]} [sender intent]]
-            (let [;; The balance a later intent is checked against MUST net off
-                  ;; what an earlier one in the same block already spent. The
-                  ;; debits are transacted once, after every intent has been
-                  ;; applied, so `balance-of` reads a database that still shows
-                  ;; the pre-block balance to all of them.
-                  ;;
-                  ;; Without this, two delegations of the same tokens both
-                  ;; pass: measured at 6,000,000 delegated twice from a balance
-                  ;; of 10,000,000, giving a validator 12,000,000 of bonded
-                  ;; stake that nobody held. Minting, from one stale read.
-                  spendable (fn [ns] (- (balance-of ns) (get debits ns 0)))
-                  {:keys [ok? reason debit credit] :as r} (apply-one state spendable sender intent)
-                  ;; The balance a LATER intent in the same block sees must
-                  ;; include what an earlier one spent, or two delegations of
-                  ;; the whole balance both pass.
-                  debits' (cond-> debits
-                            debit (update sender (fnil + 0) debit)
-                            (and credit (pos? credit)) (update sender (fnil - 0) credit))]
-              {:state (:state r)
-               :debits debits'
-               :results (conj results {:sender sender :op (:urd.stake.intent/op intent)
-                                       :ok? ok? :reason reason})}))
-          {:state state :debits {} :results []}
-          pairs))
+  ([state balance-of pairs] (apply-intents state balance-of pairs {}))
+  ([state balance-of pairs context]
+   (reduce (fn [{:keys [state debits results recipient-identities]} [sender intent]]
+             (let [;; The balance a later intent is checked against MUST net off
+                   ;; what an earlier one in the same block already spent. The
+                   ;; debits are transacted once, after every intent has been
+                   ;; applied, so `balance-of` reads a database that still shows
+                   ;; the pre-block balance to all of them.
+                   ;;
+                   ;; Without this, two delegations of the same tokens both
+                   ;; pass: measured at 6,000,000 delegated twice from a balance
+                   ;; of 10,000,000, giving a validator 12,000,000 of bonded
+                   ;; stake that nobody held. Minting, from one stale read.
+                   spendable (fn [ns] (-' (balance-of ns) (get debits ns 0)))
+                   {:keys [ok? reason debit credit recipient genesis] :as r}
+                   (apply-one state spendable sender intent
+                              (assoc context :liquid-balance
+                                     (fn [ns] (-' ((:liquid-balance context balance-of) ns) (get debits ns 0)))))
+                   ;; The balance a LATER intent in the same block sees must
+                   ;; include what an earlier one spent, or two delegations of
+                   ;; the whole balance both pass.
+                   debits' (cond-> debits
+                             debit (update sender (fnil + 0) debit)
+                             recipient (update recipient (fnil - 0) debit)
+                             (and credit (pos? credit)) (update sender (fnil - 0) credit))]
+               {:state (:state r)
+                :debits debits'
+                :recipient-identities (cond-> recipient-identities genesis (assoc recipient genesis))
+                :results (conj results {:sender sender :op (:urd.stake.intent/op intent)
+                                        :ok? ok? :reason reason})}))
+           {:state state :debits {} :results []}
+           pairs)))

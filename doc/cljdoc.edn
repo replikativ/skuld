@@ -5,6 +5,7 @@
    ["Identity"     {:file "doc/identity.md"}]
    ["Ownership"    {:file "doc/ownership.md"}]]
   ["The protocol" {}
+   ["Joining as a validator" {:file "doc/validator-join.md"}]
    ["Staking"            {:file "doc/staking.md"}]
    ["Invariants"         {:file "doc/invariants.md"}]
    ["Economics"          {:file "doc/economics.md"}]
