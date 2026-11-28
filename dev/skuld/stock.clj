@@ -14,6 +14,9 @@
               :query query/delta-sum-query :accept :every-sum-zero})
 (defn program-digest [p] (crypto/bytes->hex (byte-array (hasch/edn-hash p))))
 (def digest (program-digest program))
+(def match-program {:language :skuld/commodity-match-v1 :meter :datahike/index-fuel-v1
+                    :query query/commodity-match-query :accept :no-violations})
+(def match-digest (program-digest match-program))
 (def locations #{:source :transit :destination})
 (def commodities #{:bolts :nuts})
 (def base-fee 1000)
@@ -24,7 +27,12 @@
     unique? (assoc :db/unique :db.unique/identity)))
 
 (def schema
-  [(attr :invariant.stock/publication :db.type/string true)
+  [(attr :invariant.stock/account-key :db.type/string true)
+   (attr :invariant.stock/account-commodity :db.type/keyword false)
+   (attr :invariant.stock/match-import :db.type/string false)
+   (attr :invariant.stock/match-operator :db.type/string false)
+   (attr :invariant.stock/postings :db.type/string false)
+   (attr :invariant.stock/publication :db.type/string true)
    (attr :invariant.stock/program :db.type/string false)
    (attr :invariant.stock/digest :db.type/string false)
    (attr :invariant.stock/resource :db.type/string true)
@@ -35,7 +43,8 @@
    (attr :invariant.stock/movements :db.type/string false)])
 
 (defn slot [resource sku site] (pr-str [resource sku site]))
-(defn publication [author] (str author "/stock-transfer"))
+(defn publication [author code-id]
+  (str author (if (= match-digest code-id) "/commodity-match" "/stock-transfer")))
 
 (defn fetch [db attribute id]
   (d/q '[:find (pull ?e [*]) . :in $ ?a ?v :where [?e ?a ?v]] db attribute id))
@@ -48,9 +57,15 @@
 
 (defn valid-command? [{:keys [op legs fuel] :as cmd}]
   (case op
-    :publish (and (= #{:op :program} (set (keys cmd))) (= program (:program cmd)))
+    :publish (and (= #{:op :program} (set (keys cmd))) (contains? #{program match-program} (:program cmd)))
     :install (and (= #{:op :publisher :digest :operator} (set (keys cmd)))
                   (every? string? ((juxt :publisher :digest :operator) cmd)))
+    :post (and (= #{:op :resource :postings :fuel} (set (keys cmd)))
+               (string? (:resource cmd)) (nat-int? fuel) (<= fuel 256)
+               (vector? (:postings cmd)) (<= 1 (count (:postings cmd)) 32)
+               (every? (fn [p] (and (vector? p) (= 2 (count p))
+                                    (string? (first p)) (<= 1 (count (first p)) 64)
+                                    (commodities (second p)))) (:postings cmd)))
     :transfer (and (= #{:op :resource :legs :fuel} (set (keys cmd)))
                    (string? (:resource cmd)) (nat-int? fuel) (<= fuel 256)
                    (vector? legs) (<= 2 (count legs) 32)
@@ -86,24 +101,48 @@
               (assoc receipt :writes (conj (vec balances)
                                            {:db/id "datahike.tx" :invariant.stock/movements (pr-str legs)})))))))))
 
+(defn- post [db sender {:keys [resource postings fuel]}]
+  (let [binding (fetch db :invariant.stock/resource resource)]
+    (if-not (= sender (:invariant.stock/match-operator binding))
+      {:reason :not-resource-operator}
+      (let [published (fetch db :invariant.stock/publication (:invariant.stock/match-import binding))
+            code (edn/read-string (:invariant.stock/program published))
+            _ (when-not (= match-digest (:invariant.stock/digest published) (program-digest code))
+                (throw (ex-info "Installed posting guard disagrees with its pinned digest" {})))
+            rows (mapv (fn [i [account commodity]] [i account commodity]) (range) postings)
+            result (query/metered-commodity-query (:query code) db rows fuel)
+            receipt {:contract match-digest :fuel (:used result) :events (:events result)}]
+        (cond
+          (= :out-of-fuel (:status result)) (assoc receipt :reason :out-of-fuel)
+          (seq (:rows result)) (assoc receipt :reason :commodity-mismatch)
+          :else (assoc receipt :writes [{:db/id "datahike.tx" :invariant.stock/postings (pr-str postings)}]))))))
+
 (defn- execute [db sender {:keys [op publisher operator] :as cmd}]
   (case op
-    :publish (if (fetch db :invariant.stock/publication (publication sender))
-               {:reason :already-published}
-               {:contract digest :writes [{:invariant.stock/publication (publication sender)
-                                           :invariant.stock/program (pr-str (:program cmd))
-                                           :invariant.stock/digest digest}]})
+    :publish (let [code (:program cmd)
+                   id (program-digest code)
+                   name (publication sender id)]
+               (if (fetch db :invariant.stock/publication name)
+                 {:reason :already-published}
+                 {:contract id :writes [{:invariant.stock/publication name
+                                         :invariant.stock/program (pr-str code)
+                                         :invariant.stock/digest id}]}))
     :install (let [resource (fetch db :invariant.stock/resource sender)
-                   published (fetch db :invariant.stock/publication (publication publisher))]
+                   id (:digest cmd)
+                   name (publication publisher id)
+                   published (fetch db :invariant.stock/publication name)
+                   match? (= id match-digest)
+                   import-attr (if match? :invariant.stock/match-import :invariant.stock/import)
+                   operator-attr (if match? :invariant.stock/match-operator :invariant.stock/operator)]
                (cond
                  (nil? resource) {:reason :not-resource-owner}
-                 (:invariant.stock/digest resource) {:reason :already-installed}
-                 (not= digest (:digest cmd) (:invariant.stock/digest published)) {:reason :unknown-program}
+                 (import-attr resource) {:reason :already-installed}
+                 (not= id (:invariant.stock/digest published)) {:reason :unknown-program}
                  (nil? (account/account db operator)) {:reason :unknown-operator}
-                 :else {:contract digest :writes [{:db/id (:db/id resource)
-                                                   :invariant.stock/digest digest
-                                                   :invariant.stock/operator operator
-                                                   :invariant.stock/import (publication publisher)}]}))
+                 :else {:contract id :writes [(cond-> {:db/id (:db/id resource)
+                                                       import-attr name operator-attr operator}
+                                                (not match?) (assoc :invariant.stock/digest id))]}))
+    :post (post db sender cmd)
     :transfer (transfer db sender cmd)))
 
 (defn admit [db policy {:keys [chain sender public-key signature nonce application]}]

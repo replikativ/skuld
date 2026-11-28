@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-stock-fuel` (commit `40d2c9a3`, based on Datahike 0.8.1784).
+named `datahike-fuel-1958` (commit `2773d7f9`, based on Datahike 0.8.1958).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
@@ -46,10 +46,32 @@ Successful stock writes and the movement journal are atomic with settlement.
 The fee schedule covers this query shape. Registry reads, signature checks,
 balance lookups and ledger writes use the base fee. The engine reads an
 in-memory delta relation, bypasses the result cache and disables adaptive
-planning for metered execution. Persistent index scans, joins, recursion,
-planning work and allocation budgets need their own accounting before
-admitting more query shapes. This experiment targets the release Skuld
-uses; porting the counter to the newer Datahike planner is separate work.
+planning for metered execution. General index scans, arbitrary joins, recursion and allocation have no
+consensus fee schedule in this experiment.
+
+## Checking a posting against its account
+
+A second publication, `commodity-match`, binds an operator to the resource by
+the same owner-authorized import mechanism. Its Datalog query returns the IDs
+of violating legs. The signed postings supply the outer relation. For each
+posting, the executor looks up the account key in AVET. A missing account
+violates the guard. For a known account, it probes EAVT for the optional
+commodity. An untyped account accepts any admitted commodity. A typed
+account requires equality. The focused engine test compares this fixed plan
+with ordinary Datalog evaluation.
+
+Each posting, point lookup, matched datom and commodity comparison costs one
+unit. The unit counts logical work independently of storage pages and cache
+state. The signed order fixes the point where the budget runs out.
+
+| Request | Postings | Lookups | Matched datoms | Comparisons | Fee |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Matching typed and untyped accounts | 2 | 4 | 3 | 1 | 1,010 |
+| Wrong commodity | 1 | 2 | 2 | 1 | 1,006 |
+| Five-unit budget | 1 | 2 | 2 | 0 | 1,005 |
+| Unknown account | 1 | 1 | 0 | 0 | 1,002 |
+
+Only the accepted request writes a posting journal entry.
 
 ## What the runner verifies
 
@@ -66,3 +88,12 @@ certificates from genesis against the local committee, re-executes the exact
 signed commands, and compares all receipts, account reads, stock and journals.
 Every comparison uses the same activated digest and per-stage fuel counts.
 The committee and genesis are trusted via a private local directory.
+
+## Reopening an older ledger
+
+Run `bin/check-release-upgrade` to seed a file store with Datahike 0.8.1784
+and reopen it in a fresh JVM with the project's released dependency. The
+drill checks the account, installed guard and stored value, then submits a
+signed write that the persisted guard must refuse and charge. An older store
+can report incomplete index counts on reopen, making planner range estimates
+more expensive. The drill leaves those counts as found.
