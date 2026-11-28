@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` (commit `08412f52`, based on Datahike 0.8.1958).
+named `datahike-fuel-1958` (commit `43da3001`, based on Datahike 0.8.1958).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
