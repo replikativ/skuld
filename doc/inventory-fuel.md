@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` (commit `422b3aa4`, based on Datahike 0.8.1958).
+named `datahike-fuel-1958` (commit `22b35476`, based on Datahike 0.8.1958).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
@@ -16,7 +16,7 @@ clojure -Sdeps '{:paths ["src" "dev" "test-stock" "../datahike-fuel-1958/src"]}'
 ## What is signed
 
 Every envelope signs the chain, identity namespace, nonce and entire command.
-A publisher installs immutable code under its own `stock-transfer` name.
+A publisher stores immutable code under its identity namespace and program digest.
 A separate resource owner imports the publication by name and digest and
 appoints an operator. A transfer names the resource and its signed fuel limit.
 The ledger loads the installed code, checks its digest and admits movements
@@ -30,7 +30,7 @@ The contract executes this Datahike query over its candidate stock movements:
 ```clojure
 [:find ?commodity (sum ?quantity)
  :with ?leg
- :in $delta
+ :in $ $delta
  :where [$delta ?leg ?commodity ?location ?quantity]]
 ```
 
@@ -53,8 +53,7 @@ Successful stock writes and the movement journal are atomic with settlement.
 The fee schedule covers this query shape. Registry reads, signature checks,
 balance lookups and ledger writes use the base fee. The engine reads an
 in-memory delta relation, bypasses the result cache and disables adaptive
-planning for metered execution. General index scans, arbitrary joins, recursion and allocation have no
-consensus fee schedule in this experiment.
+planning for metered execution. The posting profile below also supports bound index joins and inclusive integer ranges.
 
 ## Beta execution limits
 
@@ -69,8 +68,8 @@ for the experiment to stop accepting inventory as its journal grows.
 | Signed input | Limit |
 | --- | --- |
 | Stock transfer | 2–32 legs, two commodities, three locations, absolute quantity up to 1,000,000,000 per leg |
-| Commodity check | 1–32 postings, up to 64 metered index probes |
-| Signed budget | 0–256 units per command |
+| Commodity check | 1–32 postings, cursor and traversal work limited by signed fuel |
+| Signed budget | 0–512 units per command |
 | Account lookup key | 1–64 UTF-8 bytes, well-formed Unicode |
 | Owner, publisher and operator identity references | 64 lowercase hex characters |
 | Program digest on install | 128 lowercase hex characters |
@@ -78,36 +77,55 @@ for the experiment to stop accepting inventory as its journal grows.
 | Devnet submission | Up to eight envelopes and 32,768 UTF-8 bytes of EDN |
 
 At maximum input, a transfer consumes 96 units. A commodity check with 32 typed
-hits consumes 192 units (32 postings, 64 seeks, 64 matched datoms and 32
-comparisons). Each also pays the 1,000-unit base fee. Registry reads, signature
+matching typed accounts under the supplied commodity guard consumes 448 units. Each also pays the 1,000-unit base fee. Registry reads, signature
 verification and settlement remain covered by that base fee. The byte limits
 apply to inventory data. Other writers and the physical storage format can
 affect node size, so these rules alone give no chain-wide disk or memory bound.
 
-## Checking a posting against its account
+## Publishing a posting invariant
 
-A second publication, `commodity-match`, binds an operator to the resource by
-the same owner-authorized import mechanism. Its Datalog query returns the IDs
-of violating legs. The signed postings supply the outer relation. For each
-posting, the executor looks up the account key in AVET. A missing account
-violates the guard. For a known account, it probes EAVT for the optional
-commodity. An untyped account accepts any admitted commodity. A typed
-account requires equality. Skuld implements the predicate and posting loop. Its focused test compares
-the result with ordinary Datalog evaluation. Datahike supplies the metered
-lookup operations for unique AVET keys and cardinality-one EAVT attributes.
+A publisher signs the language version, meter version, readable attributes,
+Datalog query and acceptance condition as one program. Owners install the
+digest and authorize an operator. Each posting contributes one input row
+`[leg-index account-key commodity]`. A nonempty result refuses the write.
+An execution limit or type error also refuses the write. Successful and
+refused executions settle the actual fuel and consume the authenticated nonce.
 
-Each posting, point lookup, matched datom and commodity comparison costs one
-unit. The unit counts logical work independently of storage pages and cache
-state. The signed order fixes the point where the budget runs out.
+For example, a publisher can forbid nuts without reading any ledger attribute:
 
-| Request | Postings | Lookups | Matched datoms | Comparisons | Fee |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Matching typed and untyped accounts | 2 | 4 | 3 | 1 | 1,010 |
-| Wrong commodity | 1 | 2 | 2 | 1 | 1,006 |
-| Five-unit budget | 1 | 2 | 2 | 0 | 1,005 |
-| Unknown account | 1 | 1 | 0 | 0 | 1,002 |
+```clojure
+{:language :skuld/posting-guard-v2
+ :meter :datahike/contract-v1
+ :reads []
+ :query '[:find ?leg :in $ $delta
+          :where [$delta ?leg ?key ?commodity] [(= ?commodity :nuts)]]
+ :accept :no-violations}
+```
 
-Only the accepted request writes a posting journal entry.
+Skuld grants read access to the account-key and account-commodity attributes;
+each publication declares the subset it needs. Admission parses the form,
+validates its index requirements, and lowers each clause to a metered
+operator. Unsupported clauses fail publication. The existing transfer
+command retains its fixed conservation policy and uses the same executor
+for grouped sums. The Datahike draft documents the full experimental
+grammar, event schedule and memory bounds.
+
+The supplied commodity guard refuses an unknown account or a posting that
+disagrees with a typed account. An untyped account accepts either commodity.
+The signed program implements those decisions with correlated disjunction,
+negation and indexed joins. The validator drill obtains these receipts:
+
+| Request | Fuel | Fee |
+| --- | ---: | ---: |
+| Matching typed and untyped accounts | 26 | 1,026 |
+| Wrong commodity | 13 | 1,013 |
+| Five-unit budget | 5 | 1,005 |
+| Unknown account | 7 | 1,007 |
+
+A second publisher-defined query reads 40 account candidates, projects one
+violating leg, and consumes 204 units. Repeating it with 100 units stops
+during the join. Both refusals preserve the journal. Four validators and
+independent warm and cold replays check the receipts and final ledger state.
 
 ## Storage work per point lookup
 
@@ -131,7 +149,8 @@ read counts for each index. Each immediate repeat fetched zero nodes.
 | 2,048 | 2 / 2 | 4 / 4 |
 | 32,768 | 2 / 2 | 5 / 5 |
 
-The receipt always charged one unit for a miss and two for a hit. A deeper
+The single-lookup query consumed three units for a miss and five for a hit,
+including the input row, cursor opening, advances and any projected result. A deeper
 tree can therefore increase storage work at the same fee. The fixture uses
 short fixed-width keys, current snapshots and unbuffered persistent sets.
 Node fetches exclude connection startup and do not measure bytes, physical

@@ -1,7 +1,7 @@
 (ns skuld.point-cost
   "Measure file-backed persistent-set node reads per charged point lookup."
   (:require [datahike.api :as d]
-            [datahike.query :as q])
+            [datahike.experimental.contract :as contract])
   (:import [org.replikativ.persistent_sorted_set PersistentSortedSet]
            [java.nio.file Files]))
 
@@ -9,8 +9,11 @@
   (let [storage (.-_storage ^PersistentSortedSet (get db index))
         reads #(get @(:stats storage) :reads 0)
         before (reads)
-        receipt (q/metered-point-plan db 2 #{} (fn [_ point] (point index prefix)))]
-    {:reads (- (reads) before) :fuel (:used receipt) :hit (some? (:rows receipt))}))
+        [attr input] (if (= :avet index) prefix (vec (reverse prefix)))
+        pattern (if (= :avet index) ['?result attr '?input] ['?input attr '?result])
+        form (conj '[:find ?result :in $ $delta :where [$delta ?input]] pattern)
+        receipt (contract/execute form #{attr} 1 db [[input]] 5)]
+    {:reads (- (reads) before) :fuel (:used receipt) :hit (boolean (seq (:rows receipt)))}))
 
 (defn measure [fanout n]
   (let [dir (.toFile (Files/createTempDirectory "skuld-point-" (make-array java.nio.file.attribute.FileAttribute 0)))
@@ -41,7 +44,7 @@
             (try
               (let [cold (probe @conn index prefix) warm (probe @conn index prefix)]
                 (when-not (and (= expected (:hit cold) (:hit warm))
-                               (= (if expected 2 1) (:fuel cold) (:fuel warm)))
+                               (= (if expected 5 3) (:fuel cold) (:fuel warm)))
                   (throw (ex-info "Unexpected point result" {:cold cold :warm warm})))
                 (println fanout n label (:fuel cold) (:reads cold) (:reads warm)))
               (finally (d/release conn))))))

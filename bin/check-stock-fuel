@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ -f ../datahike-fuel-1958/src/datahike/query.cljc ]] || {
+[[ -f ../datahike-fuel-1958/src/datahike/experimental/contract.clj ]] || {
   echo "Expected the matching Datahike experiment in ../datahike-fuel-1958" >&2
   exit 1
 }

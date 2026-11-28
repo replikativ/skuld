@@ -3,29 +3,32 @@
   (:require [clojure.core.async :refer [<!!]]
             [clojure.edn :as edn]
             [datahike.api :as d]
-            [datahike.query :as query]
+            [datahike.experimental.contract :as contract]
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
             [hasch.core :as hasch]
             [urd.crypto :as crypto]))
 
-(def program {:language :skuld/delta-sum-v1 :meter :datahike/delta-fuel-v1
-              :query query/delta-sum-query :accept :every-sum-zero})
+(def program {:language :skuld/stock-transfer-v2 :meter contract/version :reads []
+              :query '[:find ?sku (sum ?quantity) :with ?leg :in $ $delta
+                       :where [$delta ?leg ?sku ?site ?quantity]]
+              :accept :every-sum-zero})
 (defn program-digest [p] (crypto/bytes->hex (byte-array (hasch/edn-hash p))))
 (def digest (program-digest program))
+(def readable-stock-attrs #{:invariant.stock/account-key :invariant.stock/account-commodity})
 (def commodity-match-query
-  "Violating posting IDs. An existing untyped account accepts any commodity."
-  '[:find ?leg :in $ $postings
-    :where [$postings ?leg ?key ?posted]
+  '[:find ?leg :in $ $delta
+    :where [$delta ?leg ?key ?posted]
     (or-join [?key ?posted]
-             (and [(identity ?posted) _] (not [_ :invariant.stock/account-key ?key]))
+             (and [(= ?posted ?posted)] (not-join [?key] [_ :invariant.stock/account-key ?key]))
              (and [?account :invariant.stock/account-key ?key]
                   [?account :invariant.stock/account-commodity ?actual]
                   [(not= ?actual ?posted)]))])
-
-(def match-program {:language :skuld/commodity-match-v1 :meter :datahike/index-fuel-v1
+(def match-program {:language :skuld/posting-guard-v2 :meter contract/version
+                    :reads [:invariant.stock/account-key :invariant.stock/account-commodity]
                     :query commodity-match-query :accept :no-violations})
+
 (def match-digest (program-digest match-program))
 (def locations #{:source :transit :destination})
 (def commodities #{:bolts :nuts})
@@ -35,7 +38,7 @@
 ;; Limits for executing inventory commands against a current beta snapshot.
 (def max-current-datoms 65536)
 (def max-legs 32)
-(def max-fuel 256)
+(def max-fuel 512)
 (def max-key-bytes 64)
 (def max-journal-bytes 8192)
 
@@ -54,7 +57,7 @@
 
 (def schema
   [(attr :invariant.stock/account-key :db.type/string true)
-   (attr :invariant.stock/account-commodity :db.type/keyword false)
+   (assoc (attr :invariant.stock/account-commodity :db.type/keyword false) :db/index true)
    (attr :invariant.stock/match-import :db.type/string false)
    (attr :invariant.stock/match-operator :db.type/string false)
    (attr :invariant.stock/postings :db.type/string false)
@@ -68,9 +71,18 @@
    (attr :invariant.stock/quantity :db.type/long false)
    (attr :invariant.stock/movements :db.type/string false)])
 
+(defn admit-posting-program [code]
+  (let [{:keys [language meter reads query accept]} code]
+    (when-not (and (= #{:language :meter :reads :query :accept} (set (keys code)))
+                   (= :skuld/posting-guard-v2 language) (= contract/version meter)
+                   (= :no-violations accept) (vector? reads) (<= (count reads) 2)
+                   (= (count reads) (count (set reads))) (every? readable-stock-attrs reads))
+      (throw (ex-info "Unsupported posting program declaration" {:error :contract/unsupported})))
+    (contract/admit query (set reads) 3 (into {} (map (juxt :db/ident identity)) schema))))
+
 (defn slot [resource sku site] (pr-str [resource sku site]))
 (defn publication [author code-id]
-  (str author (if (= match-digest code-id) "/commodity-match" "/stock-transfer")))
+  (str author "/" code-id))
 
 (defn fetch [db attribute id]
   (d/q '[:find (pull ?e [*]) . :in $ ?a ?v :where [?e ?a ?v]] db attribute id))
@@ -83,7 +95,9 @@
 
 (defn valid-command? [{:keys [op legs fuel] :as cmd}]
   (case op
-    :publish (and (= #{:op :program} (set (keys cmd))) (contains? #{program match-program} (:program cmd)))
+    :publish (and (= #{:op :program} (set (keys cmd))) (or (= program (:program cmd))
+                      (try (boolean (admit-posting-program (:program cmd)))
+                           (catch Exception _ false))))
     :install (and (= #{:op :publisher :digest :operator} (set (keys cmd)))
                   (identity-key? (:publisher cmd)) (identity-key? (:operator cmd))
                   (let [id (:digest cmd)]
@@ -115,11 +129,11 @@
             _ (when-not (= digest (:invariant.stock/digest binding) (program-digest code))
                 (throw (ex-info "Installed inventory code disagrees with its pinned digest" {})))
             rows (mapv (fn [n [sku site qty]] [n sku site qty]) (range) legs)
-            result (query/metered-delta-query (:query code) rows fuel)
+            result (contract/execute (:query code) #{} 4 db rows fuel)
             receipt {:contract (:invariant.stock/digest binding)
                      :fuel (:used result) :events (:events result)}]
         (cond
-          (= :out-of-fuel (:status result)) (assoc receipt :reason :out-of-fuel)
+          (not= :ok (:status result)) (assoc receipt :reason (:status result))
           (some (comp (complement zero?) second) (:rows result)) (assoc receipt :reason :not-conserved)
           :else
           (let [deltas (reduce (fn [m [sku site q]] (update m [sku site] (fnil + 0) q)) {} legs)
@@ -131,36 +145,22 @@
               (assoc receipt :writes (conj (vec balances)
                                            {:db/id "datahike.tx" :invariant.stock/movements (pr-str legs)})))))))))
 
-(defn metered-commodity-query [query-form db rows fuel]
-  (when-not (= commodity-match-query query-form)
-    (throw (ex-info "Unsupported commodity query" {})))
-  (query/metered-point-plan
-   db fuel #{:posting :compare}
-   (fn [charge! point]
-     (reduce (fn [violations [leg key posted]]
-               (charge! :posting)
-               (if-let [account (point :avet [:invariant.stock/account-key key])]
-                 (if-let [commodity (point :eavt [(nth account 0) :invariant.stock/account-commodity])]
-                   (do (charge! :compare)
-                       (if (= posted (nth commodity 2)) violations (conj violations [leg])))
-                   violations)
-                 (conj violations [leg])))
-             #{} rows))))
-
 (defn- post [db sender {:keys [resource postings fuel]}]
   (let [binding (fetch db :invariant.stock/resource resource)]
     (if-not (= sender (:invariant.stock/match-operator binding))
       {:reason :not-resource-operator}
       (let [published (fetch db :invariant.stock/publication (:invariant.stock/match-import binding))
             code (edn/read-string (:invariant.stock/program published))
-            _ (when-not (= match-digest (:invariant.stock/digest published) (program-digest code))
+            id (program-digest code)
+            _ (when-not (and (= id (:invariant.stock/digest published))
+                             (.endsWith ^String (:invariant.stock/match-import binding) (str "/" id)))
                 (throw (ex-info "Installed posting guard disagrees with its pinned digest" {})))
             rows (mapv (fn [i [account commodity]] [i account commodity]) (range) postings)
-            result (metered-commodity-query (:query code) db rows fuel)
-            receipt {:contract match-digest :fuel (:used result) :events (:events result)}]
+            result (contract/execute (:query code) (set (:reads code)) 3 db rows fuel)
+            receipt {:contract id :fuel (:used result) :events (:events result)}]
         (cond
-          (= :out-of-fuel (:status result)) (assoc receipt :reason :out-of-fuel)
-          (seq (:rows result)) (assoc receipt :reason :commodity-mismatch)
+          (not= :ok (:status result)) (assoc receipt :reason (:status result))
+          (seq (:rows result)) (assoc receipt :reason :invariant-violated)
           :else (assoc receipt :writes [{:db/id "datahike.tx" :invariant.stock/postings (pr-str postings)}]))))))
 
 (defn- execute [db sender {:keys [op publisher operator] :as cmd}]
@@ -177,7 +177,7 @@
                    id (:digest cmd)
                    name (publication publisher id)
                    published (fetch db :invariant.stock/publication name)
-                   match? (= id match-digest)
+                   match? (not= id digest)
                    import-attr (if match? :invariant.stock/match-import :invariant.stock/import)
                    operator-attr (if match? :invariant.stock/match-operator :invariant.stock/operator)]
                (cond

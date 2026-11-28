@@ -121,7 +121,7 @@ height from genesis and replays the history to check the receipts and balance.
 The drill uses a private temporary directory for client submission and
 localhost WebSockets between validators. [Contract syntax and semantics](doc/invariants.md)
 
-The [metered inventory experiment](doc/inventory-fuel.md) exercises a shared warehouse, signed fuel limits and independent replay using a paired Datahike checkout.
+The [metered inventory experiment](doc/inventory-fuel.md) shows how to publish a signed Datalog invariant, limit its fuel, and replay the ledger using a paired Datahike checkout.
 
 ## Running the tests
 

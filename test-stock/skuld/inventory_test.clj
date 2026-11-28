@@ -1,6 +1,7 @@
 (ns skuld.inventory-test
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
+            [datahike.experimental.contract :as contract]
             [skuld.block :as block]
             [skuld.stock :as stock]
             [skuld.stock-devnet :as trial]
@@ -51,14 +52,15 @@
                        {:invariant.stock/account-key "general"}])
         (let [rows [[0 "typed" :bolts] [1 "typed" :nuts] [2 "general" :nuts] [3 "unknown" :bolts]]
               db @c
+              run (fn [ordered budget] (contract/execute stock/commodity-match-query stock/readable-stock-attrs 3 db ordered budget))
               ref-result (set (d/q stock/commodity-match-query db rows))]
           (is (= #{[1] [3]} ref-result))
           (doseq [ordered [rows (vec (reverse rows))]]
-            (let [complete (stock/metered-commodity-query stock/commodity-match-query db ordered 18)]
+            (let [complete (run ordered 512)]
               (is (= ref-result (:rows complete)))
-              (is (= {:posting 4 :seek 7 :datom 5 :compare 2} (:events complete))))
-            (doseq [n (range 18)]
-              (let [r (stock/metered-commodity-query stock/commodity-match-query db ordered n)]
+              (is (= 46 (:used complete))))
+            (doseq [n (range 46)]
+              (let [r (run ordered n)]
                 (is (= [:out-of-fuel n n] [(:status r) (:used r) (reduce + (vals (:events r)))]))))))
         (finally (d/release c) (d/delete-database cfg))))))
 
@@ -74,7 +76,7 @@
     (is (not (key-ok? (String. (char-array [(char 0xd800)])))))
     (is (stock/valid-command? (assoc post :postings (vec (repeat 32 [(apply str (repeat 64 "\\")) :bolts])))))
     (is (not (stock/valid-command? (assoc post :postings (vec (repeat 33 ["a" :bolts]))))))
-    (is (not (stock/valid-command? (assoc post :fuel 257))))
+    (is (not (stock/valid-command? (assoc post :fuel 513))))
     (is (not (stock/valid-command? (update post :resource str "f"))))
     (is (stock/valid-command? transfer))
     (is (not (stock/valid-command? (update transfer :legs conj [:bolts :source 1]))))))
@@ -100,7 +102,7 @@
         chain (random-uuid)
         c (trial/open-ledger genesis)
         keys (mapv #(format "%064d" %) (range 32))
-        cmd {:op :post :resource (:ns (:owner ids)) :fuel 192
+        cmd {:op :post :resource (:ns (:owner ids)) :fuel 448
              :postings (mapv #(vector % :bolts) keys)}
         sign (fn [limit] (-> (trial/envelope (:operator ids) chain 1 (assoc cmd :fuel limit))
                              (update :public-key crypto/base64->bytes)))]
@@ -121,17 +123,43 @@
             transfer (trial/envelope (:operator ids) chain 1
                                      {:op :transfer :resource (:resource cmd) :legs legs :fuel 96})
             move (stock/admit at {:chain chain} (update transfer :public-key crypto/base64->bytes))
-            ok (admit at 192)
-            exhausted (admit at 191)
+            ok (admit at 448)
+            exhausted (admit at 447)
             after (:db-after (d/with at (:apply ok)))
             above (d/db-with at [{:invariant.stock/account-key "one-past-the-limit"}])]
         (is (= stock/max-current-datoms (count at)))
-        (is (= [true 1096 {:scan 32 :project 32 :aggregate 32}]
-               ((juxt :ok? :fee :events) move)))
-        (is (= [true 1192 {:posting 32 :seek 64 :datom 64 :compare 32}]
+        (is (= [true 1096 {:input 32 :project 32 :aggregate 32}]
+               [(:ok? move) (:fee move) (select-keys (:events move) [:input :project :aggregate])]))
+        (is (= [true 1448 {:input 32 :predicate 64 :cursor 96 :advance 160 :project 0 :aggregate 0 :branch 96}]
                ((juxt :ok? :fee :events) ok)))
-        (is (= [:out-of-fuel 1191] ((juxt :reason :fee) exhausted)))
+        (is (= [:out-of-fuel 1447] ((juxt :reason :fee) exhausted)))
         (is (= (inc stock/max-current-datoms) (count above)))
         (doseq [db [above after]]
-          (is (= {:ok? false :reason :inventory-capacity :fee 0 :apply []} (admit db 192)))))
+          (is (= {:ok? false :reason :inventory-capacity :fee 0 :apply []} (admit db 448)))))
+      (finally (d/release c)))))
+
+(deftest signed-user-defined-posting-guard
+  (let [ids (zipmap [:publisher :owner :operator] (repeatedly 3 wallet/new-identity))
+        chain (random-uuid)
+        c (trial/open-ledger (update-vals ids :genesis))
+        custom (assoc stock/match-program :reads []
+                      :query '[:find ?leg :in $ $delta :where [$delta ?leg ?key ?commodity]
+                               [(= ?commodity :nuts)]])
+        id (stock/program-digest custom)
+        submit (fn [role nonce command]
+                 (let [env (update (trial/envelope (role ids) chain nonce command)
+                                   :public-key crypto/base64->bytes)
+                       r (stock/admit @c {:chain chain} env)]
+                   (when (seq (:apply r)) (d/transact c (:apply r)))
+                   r))]
+    (try
+      (is (:ok? (submit :publisher 1 {:op :publish :program custom})))
+      (is (:ok? (submit :owner 1 {:op :install :publisher (:ns (:publisher ids))
+                                  :digest id :operator (:ns (:operator ids))})))
+      (let [post {:op :post :resource (:ns (:owner ids)) :fuel 20}
+            allowed (submit :operator 1 (assoc post :postings [["general" :bolts]]))
+            refused (submit :operator 2 (assoc post :postings [["general" :nuts]]))]
+        (is (= [true id 1002] ((juxt :ok? :contract :fee) allowed)))
+        (is (= [:invariant-violated id 1003] ((juxt :reason :contract :fee) refused)))
+        (is (= 1 (count (d/datoms @c :aevt :invariant.stock/postings)))))
       (finally (d/release c)))))
