@@ -71,14 +71,19 @@
    (attr :invariant.stock/quantity :db.type/long false)
    (attr :invariant.stock/movements :db.type/string false)])
 
+(defn- bounded-publication? [{:keys [language meter reads query accept] :as code}]
+  (and (map? code) (= 5 (count code))
+       (= #{:language :meter :reads :query :accept} (set (keys code)))
+       (= contract/version meter) (vector? reads) (<= (count reads) 2)
+       (every? readable-stock-attrs reads) (= (count reads) (count (set reads)))
+       (or (and (= :skuld/posting-guard-v2 language) (= :no-violations accept))
+           (and (= :skuld/stock-transfer-v2 language) (= :every-sum-zero accept)))
+       (try (contract/check-form! query) true (catch Exception _ false))))
+
 (defn admit-posting-program [code]
-  (let [{:keys [language meter reads query accept]} code]
-    (when-not (and (= #{:language :meter :reads :query :accept} (set (keys code)))
-                   (= :skuld/posting-guard-v2 language) (= contract/version meter)
-                   (= :no-violations accept) (vector? reads) (<= (count reads) 2)
-                   (= (count reads) (count (set reads))) (every? readable-stock-attrs reads))
-      (throw (ex-info "Unsupported posting program declaration" {:error :contract/unsupported})))
-    (contract/admit query (set reads) 3 (into {} (map (juxt :db/ident identity)) schema))))
+  (when-not (and (bounded-publication? code) (= :skuld/posting-guard-v2 (:language code)))
+    (throw (ex-info "Unsupported posting program declaration" {:error :contract/unsupported})))
+  (contract/admit (:query code) (set (:reads code)) 3 (into {} (map (juxt :db/ident identity)) schema)))
 
 (defn slot [resource sku site] (pr-str [resource sku site]))
 (defn publication [author code-id]
@@ -95,9 +100,7 @@
 
 (defn valid-command? [{:keys [op legs fuel] :as cmd}]
   (case op
-    :publish (and (= #{:op :program} (set (keys cmd))) (or (= program (:program cmd))
-                      (try (boolean (admit-posting-program (:program cmd)))
-                           (catch Exception _ false))))
+    :publish (and (= #{:op :program} (set (keys cmd))) (bounded-publication? (:program cmd)))
     :install (and (= #{:op :publisher :digest :operator} (set (keys cmd)))
                   (identity-key? (:publisher cmd)) (identity-key? (:operator cmd))
                   (let [id (:digest cmd)]
@@ -166,13 +169,19 @@
 (defn- execute [db sender {:keys [op publisher operator] :as cmd}]
   (case op
     :publish (let [code (:program cmd)
-                   id (program-digest code)
-                   name (publication sender id)]
-               (if (fetch db :invariant.stock/publication name)
-                 {:reason :already-published}
-                 {:contract id :writes [{:invariant.stock/publication name
-                                         :invariant.stock/program (pr-str code)
-                                         :invariant.stock/digest id}]}))
+                   refusal (when-not (= program code)
+                             (try (admit-posting-program code) nil
+                                  (catch Exception e
+                                    (cond-> {:reason :invalid-program}
+                                      (:form (ex-data e)) (assoc :clause (:form (ex-data e)))))))]
+               (or refusal
+                   (let [id (program-digest code)
+                         name (publication sender id)]
+                     (if (fetch db :invariant.stock/publication name)
+                       {:reason :already-published}
+                       {:contract id :writes [{:invariant.stock/publication name
+                                               :invariant.stock/program (pr-str code)
+                                               :invariant.stock/digest id}]}))))
     :install (let [resource (fetch db :invariant.stock/resource sender)
                    id (:digest cmd)
                    name (publication publisher id)

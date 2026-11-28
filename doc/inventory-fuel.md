@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` (commit `22b35476`, based on Datahike 0.8.1958).
+named `datahike-fuel-1958` (commit `08412f52`, based on Datahike 0.8.1958).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
@@ -52,8 +52,7 @@ Successful stock writes and the movement journal are atomic with settlement.
 
 The fee schedule covers this query shape. Registry reads, signature checks,
 balance lookups and ledger writes use the base fee. The engine reads an
-in-memory delta relation, bypasses the result cache and disables adaptive
-planning for metered execution. The posting profile below also supports bound index joins and inclusive integer ranges.
+in-memory delta relation in signed order using its fixed operator plan. The posting profile below also supports bound index joins and inclusive integer ranges.
 
 ## Beta execution limits
 
@@ -105,7 +104,9 @@ For example, a publisher can forbid nuts without reading any ledger attribute:
 Skuld grants read access to the account-key and account-commodity attributes;
 each publication declares the subset it needs. Admission parses the form,
 validates its index requirements, and lowers each clause to a metered
-operator. Unsupported clauses fail publication. The existing transfer
+operator. An authenticated publication with an unsupported clause pays the
+base fee and returns an invalid-program receipt. A clause rejected during
+operator selection is included in that receipt. The existing transfer
 command retains its fixed conservation policy and uses the same executor
 for grouped sums. The Datahike draft documents the full experimental
 grammar, event schedule and memory bounds.
