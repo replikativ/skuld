@@ -13,6 +13,9 @@ jobs:
           name: Run the ledger suite
           command: clojure -M:test
       - run:
+          name: Verify signed guard deployment from a separate client
+          command: bin/check-guard-devnet
+      - run:
           name: Restore a Tendermint ledger across processes
           command: bin/check-tendermint-restore
 

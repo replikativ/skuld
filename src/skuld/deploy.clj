@@ -1,5 +1,6 @@
 (ns skuld.deploy
-  "Installing a guard: the contract half of the datopia model.
+  "Guard registration. Signed block deployment uses the restricted language
+  in skuld.guard. The four-source design below describes trusted installation.
 
   An invariant is a Datalog query registered against an attribute. Installing
   an attribute installs the contract that guards it, and that is strictly more
@@ -82,6 +83,7 @@
             [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
             [skuld.ledger.account :as account]
+            [skuld.guard :as guard]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]
             [datahike.api :as d]
@@ -391,15 +393,35 @@
   (or (= (namespace a) sender)
       (contains? (set system-writers) sender)))
 
-(defn admit-registration
+(defn- install-value-guard [db registration balance base charge]
+  (let [attr (:guards registration)
+        binding (guard/compile-registration registration)
+        cost (:base fees)
+        refusal (fn [reason] {:ok? false :reason reason :fee base :apply (charge base)})]
+    (cond
+      (or (nil? binding)
+          (not (contains? (:schema db) :invariant/v1-attribute))
+          (not= :db.type/long (get-in (:schema db) [attr :db/valueType])))
+      (refusal :invalid-registration)
+
+      (:invariant/v1-operator (guard/binding-for db attr))
+      (refusal :already-guarded)
+
+      (> cost balance)
+      (refusal :insufficient-funds)
+
+      :else {:ok? true :fee cost :apply (conj (charge cost) binding)})))
+
+(defn- admit-registration*
   "Decide, price and produce the transaction installing a guard.
 
   Mirrors `skuld.boundary/admit`: the same refusal ordering, the same rule
   that everything past the signature is charged. Returns
   `{:ok? :reason :fee :apply}`."
-  [db {:keys [chain schedule system-writers] :or {schedule cost/default-schedule}}
+  [live? db {:keys [chain schedule system-writers] :or {schedule cost/default-schedule}}
    {:keys [sender public-key signature nonce registration] :as envelope}]
-  (let [base (:base schedule)]
+  (let [base (:base schedule)
+        digest (if live? guard/registration-digest registration-digest)]
     (cond
       (not= chain (:chain envelope))
       {:ok? false :reason :wrong-chain :fee 0 :apply []}
@@ -411,7 +433,7 @@
       {:ok? false :reason :sender-key-mismatch :fee 0 :apply []}
 
       (not (<!! (go (try (true? (<! (sign/verify public-key
-                                                 (registration-digest chain sender nonce registration)
+                                                 (digest chain sender nonce registration)
                                                  (crypto/base64->bytes signature))))
                          (catch Throwable _ false)))))
       {:ok? false :reason :bad-signature :fee 0 :apply []}
@@ -431,8 +453,12 @@
                            :urd.account/nonce (inc (:nonce acct))}
                           {:db/id "datahike.tx" account/fee-attr amt}])]
             (cond
-              (not (may-guard? sender (:guards registration) system-writers))
+              (not (and (qualified-keyword? (:guards registration))
+                        (may-guard? sender (:guards registration) (when-not live? system-writers))))
               {:ok? false :reason :may-not-guard-that-attribute :fee base :apply (charge base)}
+
+              live?
+              (install-value-guard db registration balance base charge)
 
               :else
               (if-let [bad (validate registration)]
@@ -444,3 +470,13 @@
                     {:ok? true :fee f
                      :apply (into (install-tx-data (assoc registration :installer sender))
                                   (charge f))}))))))))))
+
+(defn admit-registration
+  "Validate a legacy four-source registration for a trusted local installer."
+  [db policy envelope]
+  (admit-registration* false db policy envelope))
+
+(defn admit-block-registration
+  "Signed installation of a restricted v1 value guard."
+  [db policy envelope]
+  (admit-registration* true db policy envelope))
