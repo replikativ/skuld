@@ -132,7 +132,7 @@
        :urd.account/balance (+ cur amount)
        :urd.account/genesis (pr-str genesis)}])))
 
-(defn- charge-tx-data
+(defn charge-tx-data
   "Debit `from`, advance `from`'s nonce, and record the fee on the transaction.
 
   Computed from the database value rather than expressed as an increment,
