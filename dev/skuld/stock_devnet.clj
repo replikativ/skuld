@@ -30,7 +30,7 @@
       db)))
 
 (defn valid-batch? [genesis chain body]
-  (and (string? body) (<= (count body) 32768)
+  (and (stock/bounded-text? body 32768)
        (try
          (let [batch (edn/read-string body)
                senders (set (map authz/namespace-for (vals genesis)))]

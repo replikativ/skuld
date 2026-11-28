@@ -49,6 +49,34 @@ in-memory delta relation, bypasses the result cache and disables adaptive
 planning for metered execution. General index scans, arbitrary joins, recursion and allocation have no
 consensus fee schedule in this experiment.
 
+## Beta execution limits
+
+The inventory application accepts a current snapshot of at most **65,536
+datoms**. This counts all current EAVT entries, including schema and transaction
+metadata. Each command checks its own pre-state. A command at the ceiling may
+settle and take the ledger above it. Subsequent inventory commands receive
+`:inventory-capacity` with zero fee, zero nonce consumption and no writes.
+Other block operations keep their own admission rules. Operators should plan
+for the experiment to stop accepting inventory as its journal grows.
+
+| Signed input | Limit |
+| --- | --- |
+| Stock transfer | 2–32 legs, two commodities, three locations, absolute quantity up to 1,000,000,000 per leg |
+| Commodity check | 1–32 postings, up to 64 metered index probes |
+| Signed budget | 0–256 units per command |
+| Account lookup key | 1–64 UTF-8 bytes, well-formed Unicode |
+| Owner, publisher and operator identity references | 64 lowercase hex characters |
+| Program digest on install | 128 lowercase hex characters |
+| Stored movement or posting journal | 8,192 UTF-8 bytes of printed EDN |
+| Devnet submission | Up to eight envelopes and 32,768 UTF-8 bytes of EDN |
+
+At maximum input, a transfer consumes 96 units. A commodity check with 32 typed
+hits consumes 192 units (32 postings, 64 seeks, 64 matched datoms and 32
+comparisons). Each also pays the 1,000-unit base fee. Registry reads, signature
+verification and settlement remain covered by that base fee. The byte limits
+apply to inventory data. Other writers and the physical storage format can
+affect node size, so these rules alone give no chain-wide disk or memory bound.
+
 ## Checking a posting against its account
 
 A second publication, `commodity-match`, binds an operator to the resource by

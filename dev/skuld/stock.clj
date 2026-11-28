@@ -32,6 +32,22 @@
 (def base-fee 1000)
 (def initial-funds 1000000)
 
+;; Limits for executing inventory commands against a current beta snapshot.
+(def max-current-datoms 65536)
+(def max-legs 32)
+(def max-fuel 256)
+(def max-key-bytes 64)
+(def max-journal-bytes 8192)
+
+(defn bounded-text? [value limit]
+  (and (string? value) (<= 1 (count value) limit)
+       (let [charset java.nio.charset.StandardCharsets/UTF_8]
+         (and (.canEncode (.newEncoder charset) ^String value)
+              (<= (alength (.getBytes ^String value charset)) limit)))))
+
+(defn- identity-key? [value]
+  (and (string? value) (= 64 (count value)) (re-matches #"[0-9a-f]{64}" value)))
+
 (defn- attr [ident type unique?]
   (cond-> {:db/ident ident :db/valueType type :db/cardinality :db.cardinality/one}
     unique? (assoc :db/unique :db.unique/identity)))
@@ -69,21 +85,25 @@
   (case op
     :publish (and (= #{:op :program} (set (keys cmd))) (contains? #{program match-program} (:program cmd)))
     :install (and (= #{:op :publisher :digest :operator} (set (keys cmd)))
-                  (every? string? ((juxt :publisher :digest :operator) cmd)))
+                  (identity-key? (:publisher cmd)) (identity-key? (:operator cmd))
+                  (let [id (:digest cmd)]
+                    (and (string? id) (= 128 (count id)) (re-matches #"[0-9a-f]{128}" id))))
     :post (and (= #{:op :resource :postings :fuel} (set (keys cmd)))
-               (string? (:resource cmd)) (nat-int? fuel) (<= fuel 256)
-               (vector? (:postings cmd)) (<= 1 (count (:postings cmd)) 32)
+               (identity-key? (:resource cmd)) (nat-int? fuel) (<= fuel max-fuel)
+               (vector? (:postings cmd)) (<= 1 (count (:postings cmd)) max-legs)
                (every? (fn [p] (and (vector? p) (= 2 (count p))
-                                    (string? (first p)) (<= 1 (count (first p)) 64)
-                                    (commodities (second p)))) (:postings cmd)))
+                                    (bounded-text? (first p) max-key-bytes)
+                                    (commodities (second p)))) (:postings cmd))
+               (bounded-text? (pr-str (:postings cmd)) max-journal-bytes))
     :transfer (and (= #{:op :resource :legs :fuel} (set (keys cmd)))
-                   (string? (:resource cmd)) (nat-int? fuel) (<= fuel 256)
-                   (vector? legs) (<= 2 (count legs) 32)
+                   (identity-key? (:resource cmd)) (nat-int? fuel) (<= fuel max-fuel)
+                   (vector? legs) (<= 2 (count legs) max-legs)
                    (every? (fn [leg]
                              (and (vector? leg) (= 3 (count leg))
                                   (let [[sku site q] leg]
                                     (and (commodities sku) (locations site) (int? q)
-                                         (<= -1000000000 q 1000000000) (not (zero? q)))))) legs))
+                                         (<= -1000000000 q 1000000000) (not (zero? q)))))) legs)
+                   (bounded-text? (pr-str legs) max-journal-bytes))
     false))
 
 (defn- transfer [db sender {:keys [resource legs fuel]}]
@@ -172,19 +192,22 @@
     :transfer (transfer db sender cmd)))
 
 (defn admit [db policy {:keys [chain sender public-key signature nonce application]}]
-  (let [{:keys [eid balance genesis] prior :nonce} (account/account db sender)
-        unauth (fn [reason] {:ok? false :reason reason :fee 0 :apply []})]
+  (let [unauth (fn [reason] {:ok? false :reason reason :fee 0 :apply []})]
     (cond
       (not= chain (:chain policy)) (unauth :wrong-chain)
+      (> (count db) max-current-datoms) (unauth :inventory-capacity)
       (not (valid-command? application)) (unauth :malformed-command)
-      (not (authz/authorised? genesis public-key sender)) (unauth :unknown-key)
-      (not (try (true? (<!! (sign/verify public-key (signature-input chain sender nonce application)
-                                         (crypto/base64->bytes signature))))
-                (catch Exception _ false))) (unauth :bad-signature)
-      (not= nonce (inc prior)) (unauth :bad-nonce)
-      (< balance (+ base-fee (:fuel application 0))) (unauth :insufficient-reserve)
       :else
-      (let [{:keys [reason writes] :as result} (execute db sender application)
-            fee (+ base-fee (:fuel result 0))
-            settlement (account/charge-tx-data db {:from-eid eid :from-balance balance :from-nonce prior :fee fee})]
-        (assoc (dissoc result :writes) :ok? (nil? reason) :fee fee :apply (into settlement writes))))))
+      (let [{:keys [eid balance genesis] prior :nonce} (account/account db sender)]
+        (cond
+          (not (authz/authorised? genesis public-key sender)) (unauth :unknown-key)
+          (not (try (true? (<!! (sign/verify public-key (signature-input chain sender nonce application)
+                                             (crypto/base64->bytes signature))))
+                    (catch Exception _ false))) (unauth :bad-signature)
+          (not= nonce (inc prior)) (unauth :bad-nonce)
+          (< balance (+ base-fee (:fuel application 0))) (unauth :insufficient-reserve)
+          :else
+          (let [{:keys [reason writes] :as result} (execute db sender application)
+                fee (+ base-fee (:fuel result 0))
+                settlement (account/charge-tx-data db {:from-eid eid :from-balance balance :from-nonce prior :fee fee})]
+            (assoc (dissoc result :writes) :ok? (nil? reason) :fee fee :apply (into settlement writes))))))))
