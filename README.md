@@ -231,7 +231,7 @@ Not "untested" — *not built yet*, and the chain would behave wrongly if used:
 
 - The block pays matured unbonding principal and allocates fees. Validator commission and delegator rewards are withdrawable. Operators can reconcile a finalized snapshot against the opening supply with `skuld.block/reconcile-supply`.
 - Public-network genesis allocations, validator incentives, governance and collateral rate changes need an agreed policy. [Economics](doc/economics.md)
-- On-chain guard deployment supports metered queries over resolved assertions and retractions, as well as integer value predicates. A guard may read declared attributes of other accounts. Its owner controls the trigger and can replace the guard by digest or freeze it permanently. The four-source
+- On-chain guard deployment supports metered queries over resolved assertions and retractions, as well as integer value predicates. A guard may read declared attributes of other accounts. Only the attribute owner can attach a revision to that attribute. An attribute can have four guards. Within an envelope each distinct triggered revision executes once and sees resolved changes on its readable attributes. Named contract revisions can be published independently, replaced by digest or frozen. The four-source
   guard and rule-program registration API is limited to trusted local installation.
 - Authenticated equivocation evidence still needs a block entry point:
   `stake/handle-equivocation` has no live block caller, so slashing

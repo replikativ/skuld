@@ -5,6 +5,7 @@
             [org.replikativ.geheimnis.sign :as sign]
             [skuld.block :as block]
             [skuld.guard :as guard]
+            [skuld.transaction :as transaction]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.account :as account]
             [skuld.ledger.storage :as storage]
@@ -34,6 +35,22 @@
 
 (defn active-guard [db attribute]
   (guard/binding-for (block/finalized-db db) attribute))
+
+(defn active-guards [db attribute]
+  (mapv #(select-keys % [:invariant/guard-digest :invariant/guard-target])
+        (guard/active-revisions (block/finalized-db db) attribute)))
+
+(defn preview-guards
+  "Preview ordinary write pricing and metered guards on a finalized snapshot before signing.
+   Final admission also checks signatures, trusted invariants, collateral and block limits."
+  ([db sender nonce forms fuel] (preview-guards db sender nonce forms fuel nil))
+  ([db sender nonce forms fuel schedule]
+   (cond
+     (not (and (nat-int? fuel) (<= fuel guard/max-fuel))) {:ok? false :reason :invalid-fuel}
+     (not (transaction/input-fits? forms)) {:ok? false :reason :input-limit}
+     :else (dissoc (account/settle (block/finalized-db db)
+                                   {:sender sender :nonce nonce :tx-data forms :fuel fuel}
+                                   {:schedule schedule}) :apply))))
 
 (defn- signed [id chain nonce fields digest]
   (assoc fields :chain chain :nonce nonce :sender (:ns id) :public-key (:public id)

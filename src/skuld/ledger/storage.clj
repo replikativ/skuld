@@ -94,7 +94,7 @@
       (authz/key-namespace? ns*) ns*
       (= ns* "invariant")
       (let [row (d/entity db e)]
-        (some-> (or (:invariant/guard-target row) (:invariant/guarded-attribute row)) namespace))
+        (some-> (or (:invariant/guard-target row) (:invariant/guarded-attribute row) (:invariant/contract-name row)) namespace))
       (not (own/protocol-attribute? a))
       (some-> (:urd/owner (d/entity db e)) :urd.account/key)
       ;; Built-in applications under invariant.* can write unowned protocol

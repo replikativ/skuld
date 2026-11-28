@@ -26,7 +26,8 @@
                                                         :txs [(wire/encode-envelope env)]})))))
         nonce (fn [id] (:next-nonce (client/account-state @conn (:ns id))))
         rule {:guards requested :reads [cap]
-              :query (conj '[:find ?show :in $before $after $delta :where [$delta ?show _ ?qty :added]]
+              :query (conj '[:find ?show :in $before $after $delta :where]
+                           ['$delta '?show requested '?qty :added]
                            ['$after '?show cap '?capacity] '[(> ?qty ?capacity)])}]
     (try
       (doseq [schema [account/schema block/schema guard/schema

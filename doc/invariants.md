@@ -9,8 +9,7 @@ that guards it.
 ## Metered guards on signed Datahike transactions
 
 In the draft, run `clojure -X:deps prep` once to compile the pinned Datahike
-dependency. Install `skuld.guard/schema` at genesis. An account can register
-one active guard on an existing attribute in its identity namespace.
+dependency. Install `skuld.guard/schema` at genesis. An account can install a guard directly on an existing attribute in its identity namespace, or attach a published revision as described below.
 Use `(skuld.client/sign-guard signer chain nonce registration)` to build the
 signed envelope, then submit it like an ordinary write. For example, protect the value 7
 from being removed by any operation, including a map replacement:
@@ -30,19 +29,19 @@ their guard budget is zero. A redundant assertion produces no change row.
 
 | Input or outcome | Contract semantics |
 | --- | --- |
-| `$delta` | Resolved changes of the guarded attribute. Rows are `[entity attribute value :added]` or `[entity attribute value :retracted]`. Both sides of a cardinality-one replacement are visible. |
+| `$delta` | Resolved changes across the envelope for declared reads and the directly guarded attribute. Rows are `[entity attribute value :added]` or `[entity attribute value :retracted]`. Both sides of a cardinality-one replacement are visible. |
 | `$before` | Database immediately before this envelope. Both snapshot sources use the same declared read attributes. |
 | `$after` | Candidate post-state after applying the stamped user forms and before charging the account. Indexed reads are restricted to declared attributes in identity-owned namespaces, including those of other accounts. |
 | Result | Any result row refuses the business writes. Empty results allow later checks to continue. Guard bindings are read from pre-state; an installation in an earlier envelope of the same block is already effective. |
-| Ordering | Sort guards by attribute, then change rows within a guard by entity ID, operation keyword and value. Every triggered guard draws from the same signed budget. Evaluation stops on the first refusal. |
-| Limits | At most 512 fuel per transaction, eight declared read attributes and 32 changes per triggered attribute. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
+| Ordering | Discover attachments in attribute order and execute each distinct revision once in digest order. Sort change rows by attribute, entity ID, operation and value. Every triggered guard draws from the same signed budget. Evaluation stops on the first refusal. |
+| Limits | At most 512 fuel per transaction, eight declared read attributes and 32 visible changes per invocation. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
 | Fee and receipt | Reserve the priced write plus the signed guard limit. A successful write costs the ordinary transaction fee plus one unit per unit consumed. A guard refusal spends the nonce and charges the base fee plus consumed fuel. Receipts list guards, event counts for executed queries and total fuel. Later storage or trusted-invariant refusals retain the fuel charge. A block-capacity deferral charges zero and preserves the nonce. |
 
-Signed fuel measures the contract query. Skuld applies a separate
+Signed fuel covers each matched metered attachment and query execution. Skuld applies a separate
 [transaction preparation limit](transactions.md#transaction-preparation-limit)
 while Datahike builds the candidate report before guard dispatch. The current
 profile exposes both snapshots from the same speculative transaction report
-and the resolved changes for the triggering attribute. Trusted Kontor
+and the resolved changes visible to the invocation. Trusted Kontor
 invariants have the four-source interface described below.
 
 For example, to reject a new price on a booking that was already confirmed,
@@ -52,8 +51,8 @@ actual namespaced attribute keywords.
 ```clojure
 {:guards price
  :reads [status]
- :query (conj '[:find ?booking :in $before $after $delta
-                :where [$delta ?booking _ _ :added]]
+ :query (conj '[:find ?booking :in $before $after $delta :where]
+              ['$delta '?booking price '_ :added]
               ['$before '?booking status :confirmed])}
 ```
 
@@ -78,8 +77,8 @@ are the identity-derived namespace strings.
 (def capacity-guard
   {:guards requested
    :reads [capacity]
-   :query (conj '[:find ?show :in $before $after $delta
-                  :where [$delta ?show _ ?qty :added]]
+   :query (conj '[:find ?show :in $before $after $delta :where]
+                ['$delta '?show requested '?qty :added]
                 ['$after '?show capacity '?limit]
                 '[(> ?qty ?limit)])})
 ```
@@ -94,6 +93,55 @@ capacity, installed by the theatre. The ordinary transaction boundary enforces
 attribute ownership independently of both guards. Declaring a read grants no
 authority to change the theatre's capacity. Protocol attributes such as
 `:urd.account/balance` are outside the declared read set allowed by this profile.
+
+## Publishing and attaching contracts
+
+Each map below is the registration argument to `skuld.client/sign-guard`.
+The publisher signs the first. Only the owner of the attribute can sign the
+second and third. Use the digest from the publication receipt.
+
+```clojure
+{:contract (keyword publisher "booking-rule") :reads [price status] :query query}
+{:guards price :attach digest}
+{:guards price :detach digest}
+```
+
+Publication alone creates no triggers. A named contract can be revised with
+`:replaces` or frozen with `:immutable?`. An existing attachment continues
+to execute its exact approved revision until the attribute owner changes it.
+Attach only to an attribute included in that revision's reads.
+`(skuld.client/active-guards db price)` lists every active revision.
+Before signing, call `(skuld.client/preview-guards db sender nonce forms fuel)`
+to estimate ordinary write fees and inspect metered guard receipts on the
+finalized snapshot. Final admission also checks signatures, trusted invariants,
+storage collateral and block capacity.
+The publisher pays storage collateral for retained revisions. The attribute
+owner pays for the attachment. Registrations accept at most 256 input nodes,
+depth 16 and 8192 bytes of scalar input under the protocol size measure.
+
+An attribute has four slots including its optional direct guard. A changed
+attribute is looked up in the pre-state attribute registry. Each matched
+metered attachment costs one discovery fuel, even when another attribute
+already triggered the revision. Successful queries charge their ordinary
+event schedule. A receipt includes total fuel, discovery fuel when spent, and
+the sorted triggering attributes for each executed revision. Scalar predicates
+occupy a slot and count toward the invocation limit under their existing fee.
+
+The dispatch limits are 1024 report datoms, 64 distinct changed
+attributes, eight distinct triggered revisions and 512 signed fuel per
+envelope. A limit refusal discards the business writes. The report and
+attribute caps bound grouping and unsuccessful lookups even on zero-fuel
+writes. Query input is capped at 32 visible changes, including changes to
+readable attributes on other entities. Use a literal attribute in the leading
+delta pattern when only one type of change should produce a violation.
+
+Run the dispatch benchmark from the repository root. It measures prepared
+reports on an in-memory store for zero matches, 1,000 unrelated revisions,
+four shared revisions and eight distinct revisions.
+
+```sh
+clojure -Sdeps '{:paths ["src" "dev"]}' -M -m skuld.guard-cost
+```
 
 ## Replacing or freezing a guard
 

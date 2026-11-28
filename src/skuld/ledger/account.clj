@@ -316,7 +316,7 @@
     (if (contains? admission :fuel)
       (let [{:keys [eid balance]} (account db sender)
             fee (+ (:fee r) (:fuel admission))]
-        (merge r (select-keys admission [:fuel :guards])
+        (merge r (select-keys admission [:fuel :discovery-fuel :guards])
                {:fee fee :apply (charge-tx-data db {:from-eid eid :from-balance balance
                                                     :from-nonce (dec nonce) :fee fee})}))
       r)))

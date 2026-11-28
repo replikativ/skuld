@@ -180,7 +180,7 @@
               (do
                 (ensure! (= [true false false false] (mapv :ok? results)) "Unexpected transaction outcomes")
                 (ensure! (= [nil :invariant-violated :invariant-violated :bad-nonce] (mapv :reason results)) "Unexpected refusal")
-                (ensure! (= [6 5 6 nil] (mapv :fuel results)) "Unexpected guard fuel")
+                (ensure! (= [7 6 7 nil] (mapv :fuel results)) "Unexpected guard fuel")
                 (ensure! (= {:account {:nonce 4 :balance (- 10000000 fees)} :values #{[7]}} ledger)
                          "Unexpected balance, nonce or stored value")))
             (println (pr-str {:verified-height (dec (count history)) :receipts results :state ledger}))

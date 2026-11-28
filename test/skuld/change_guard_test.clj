@@ -12,6 +12,7 @@
             [skuld.wire :as wire]
             [skuld.ledger.account :as account]
             [skuld.ledger.cost :as cost]
+            [skuld.ledger.storage :as storage]
             [skuld.ledger.authz :as authz]
             [urd.crypto :as crypto]))
 
@@ -59,8 +60,8 @@
                        (tx 4 [{:db/id "row" a 7 b 1}] 32)])
             eid (d/q [:find '?e '. :where ['?e a 7]] @c)]
         (is (= [:invalid-registration nil nil nil] (mapv :reason [invalid ra rb created])))
-        (is (= [a b] (mapv :attribute (:guards created))))
-        (is (= (:fuel created) (reduce + (map :used (:guards created)))))
+        (is (= #{a b} (set (map :attribute (:guards created)))))
+        (is (= (:fuel created) (reduce + (:discovery-fuel created) (map :used (:guards created)))))
         (let [noop (tx 5 [[:db/add eid a 7]] 1)
               [tampered ok] (submit 2 [(assoc noop :fuel 2) noop])]
           (is (= [:bad-signature 0] ((juxt :reason :fee) tampered)))
@@ -73,9 +74,9 @@
                          (tx 9 [[:db/add eid b -1]] 32)
                          (tx 10 [{:db/id "fresh" a 1 b 2}] 2)])]
           (is (= (repeat 4 :invariant-violated) (map :reason [replace retract nested negative])))
-          (is (= 4 (:fuel replace)))
+          (is (= 5 (:fuel replace)))
           (is (= [:out-of-fuel 2 1002] ((juxt :reason :fuel :fee) exhausted)))
-          (is (= [1 1] (mapv :used (:guards exhausted))))
+          (is (= [2 [0]] [(:discovery-fuel exhausted) (mapv :used (:guards exhausted))]))
           (is (= #{[7 1]} (d/q [:find '?x '?y :where ['?e a '?x] ['?e b '?y]] @c)))
           (is (= 10 (:nonce (account/account @c sender)))))
         (let [[too-many] (submit 4 [(tx 11 (mapv #(hash-map :db/id (str "more-" %) a %) (range 33)) 128)])
@@ -83,9 +84,9 @@
               rate (quot (- (:urd.account/balance owner) 3000) (:urd.account/storage-bytes owner))
               [storage] (submit-with 5 {:storage-rate rate}
                                      [(tx 12 [{:db/id "cannot-store" a 8}] 8)])]
-          (is (= [:change-limit 0] ((juxt :reason :fuel) too-many)))
-          (is (= [:insufficient-storage 1] ((juxt :reason :fuel) storage)))
-          (is (= (inc (:fee (account/settle @c {:sender sender :nonce 13 :tx-data []} {})))
+          (is (= [:change-limit 1] ((juxt :reason :fuel) too-many)))
+          (is (= [:insufficient-storage 2] ((juxt :reason :fuel) storage)))
+          (is (= (+ 2 (:fee (account/settle @c {:sender sender :nonce 13 :tx-data []} {})))
                  (:fee storage)))
           (doseq [conn [c replica]]
             (is (= 12 (:nonce (account/account @conn sender))))
@@ -153,7 +154,8 @@
         submit (fn [h & envs] (:results (block/apply-block conn {:chain chain}
                                                            {:height h :time h :commit {} :txs envs})))
         rule {:guards requested :reads [capacity]
-              :query (conj '[:find ?e :in $before $after $delta :where [$delta ?e _ ?qty :added]]
+              :query (conj '[:find ?e :in $before $after $delta :where]
+                           ['$delta '?e requested '?qty :added]
                            ['$after '?e capacity '?cap] '[(> ?qty ?cap)])}
         scalar {:guards requested :query (guard/predicate-query '<= 20)}]
     (try
@@ -214,7 +216,8 @@
         write (fn [n ops] (client/sign-write id :bookings n ops 32))
         rule {:guards price :reads [status]
               :query (conj '[:find ?booking :in $before $after $delta
-                             :where [$delta ?booking _ _ :added]]
+                             :where]
+                           ['$delta '?booking price '_ :added]
                            ['$before '?booking status :confirmed])}]
     (try
       (doseq [schema [account/schema block/schema guard/schema
@@ -234,4 +237,82 @@
                                          (write 5 [[:db/add booking price 20]]))]
           (is (every? :ok? [released repriced]))
           (is (= 20 (price (d/entity @conn booking))))))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(deftest owner-pinned-contracts-and-envelope-dispatch
+  (let [publisher (client/signer (client/new-identity))
+        owner (client/signer (client/new-identity))
+        attr #(keyword (:ns owner) %)
+        a (attr "amount") b (attr "currency") c (attr "scope") hidden (attr "private")
+        named #(keyword (:ns publisher) (str "rule-" %))
+        cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        chain :attachments
+        height (atom 0)
+        submit (fn [env]
+                 (let [h (swap! height inc)]
+                   (first (:results (block/apply-block conn {:chain chain}
+                                                      {:height h :time h :commit {} :txs [(wire/encode-envelope env)]})))))
+        nonce #(inc (:nonce (account/account @conn (:ns %))))
+        reg (fn [id form] (submit (client/sign-guard id chain (nonce id) form)))
+        query '[:find ?e :in $before $after $delta :where [$delta ?e _ 99 :added]]
+        publish (fn [n] (reg publisher {:contract (named n) :reads [a b c] :query query}))
+        attach (fn [id k digest] (reg id {:guards k :attach digest}))
+        write (fn [m] (submit (client/sign-write owner chain (nonce owner) [m] 512)))]
+    (try
+      (doseq [schema [account/schema block/schema guard/schema
+                      (mapv #(hash-map :db/ident % :db/valueType :db.type/long
+                                       :db/cardinality :db.cardinality/one) [a b c hidden])]]
+        (d/transact conn schema))
+      (doseq [id [publisher owner]]
+        (d/transact conn (account/credit-tx-data @conn (:ns id) 100000000 (:genesis id))))
+      (let [published (mapv publish (range 9))
+            digests (mapv :guard-digest published)
+            first-rev (first digests)]
+        (is (every? :ok? published))
+        (is (pos? (:storage-bytes (client/account-state @conn (:ns publisher)))))
+        (is (empty? (client/active-guards @conn a)))
+        (is (= :may-not-guard-that-attribute (:reason (attach publisher a first-rev))))
+        (is (= :undeclared-trigger (:reason (attach owner hidden first-rev))))
+        (is (:ok? (attach owner a first-rev)))
+        (is (:ok? (attach owner b first-rev)))
+        (is (= :already-attached (:reason (attach owner a first-rev))))
+        (is (= [first-rev] (mapv :invariant/guard-digest (client/active-guards @conn a))))
+        (is (:ok? (write {:db/id "untriggered" c 99})))
+        (is (= [:out-of-fuel 0]
+               ((juxt :reason :fuel)
+                (submit (client/sign-write owner chain (nonce owner) [{:db/id "zero" a 1}] 0)))))
+        (is (= :dispatch-limit
+               (with-redefs [guard/max-changed-attributes 1]
+                 (:reason (write {:db/id "too-wide" a 1 b 2})))))
+        (is (= :dispatch-limit
+               (with-redefs [guard/max-report-rows 1]
+                 (:reason (write {:db/id "too-large" a 1 b 2})))))
+        (let [form {:db/id "ok" a 1 b 2 hidden 99}
+              preview (client/preview-guards @conn (:ns owner) (nonce owner) [form] 512)
+              ok (write form)
+              denied (write {:db/id "bad" a 1 c 99})]
+          (is (:ok? ok))
+          (is (= (select-keys preview [:fee :fuel :guards]) (select-keys ok [:fee :fuel :guards])))
+          (is (= [2 1 [a b]] [(:discovery-fuel ok) (count (:guards ok)) (get-in ok [:guards 0 :triggers])]))
+          (is (= :invariant-violated (:reason denied))))
+        (let [revised (reg publisher {:contract (named 0) :reads [a b c] :replaces first-rev
+                                      :query '[:find ?e :in $before $after $delta :where [$delta ?e _ 42 :added]]})]
+          (is (:ok? revised))
+          (is (= first-rev (:invariant/guard-digest (first (client/active-guards @conn a)))))
+          (is (= :invariant-violated (:reason (write {:db/id "still-pinned" a 99}))))
+          (is (:ok? (reg owner {:guards b :detach first-rev}))))
+        (doseq [digest (subvec digests 1 4)] (is (:ok? (attach owner a digest))))
+        (is (= :attachment-limit (:reason (attach owner a (digests 4)))))
+        (doseq [digest (subvec digests 4 8)] (is (:ok? (attach owner b digest))))
+        (let [eight (write {:db/id "eight" a 1 b 2})]
+          (is (:ok? eight))
+          (is (= (sort (take 8 digests)) (map :guard-digest (:guards eight)))))
+        (is (:ok? (attach owner c (digests 8))))
+        (let [limit (write {:db/id "nine" a 1 b 2 c 3})]
+          (is (= [:invocation-limit 9] ((juxt :reason :discovery-fuel) limit)))
+          (is (empty? (:guards limit))))
+        (is (empty? (storage/audit @conn (into {} (for [id [publisher owner]]
+                                               [(:ns id) (storage/recorded @conn (:ns id))]))))))
       (finally (d/release conn) (d/delete-database cfg)))))
