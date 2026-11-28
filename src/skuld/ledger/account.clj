@@ -45,6 +45,7 @@
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [skuld.ledger.cost :as cost]
+            [skuld.guard :as guard]
             [skuld.ledger.ownership :as own]))
 
 (def key-attr
@@ -235,7 +236,7 @@
   protocol overhead, covered by the base fee. The consequence is that the
   applied transaction contains a few more datoms than were paid for, which is
   a constant per transaction and not a lever anyone can pull."
-  [db {:keys [sender nonce tx-data]} {:keys [schedule]}]
+  [db {:keys [sender nonce tx-data fuel] :or {fuel 0}} {:keys [schedule]}]
   ;; `(or schedule ...)`, NOT a `:or` default in the destructuring. `:or` fires
   ;; only when the key is ABSENT, and every caller in this system passes it
   ;; explicitly: `skuld.block` threads `{:schedule (:schedule policy)}`, which
@@ -282,11 +283,28 @@
               {:ok? false :reason :out-of-scope :fee base :apply (charge base)
                :violations (mapv #(select-keys % [:attr :reason]) vs)}
 
-              (> (:cost priced) balance)
+              (> (+' (:cost priced) fuel) balance)
               {:ok? false :reason :insufficient-funds :fee base
-               :apply (charge base) :needed (:cost priced) :balance balance}
+               :apply (charge base) :needed (+' (:cost priced) fuel) :balance balance}
 
               :else
-              (let [fee (:cost priced)]
-                {:ok? true :fee fee :datoms (:datoms priced)
-                 :apply (into (vec with-meta*) (charge fee))}))))))))
+              (let [receipt (guard/evaluate-changes (:report priced) fuel)
+                    used (:fuel receipt 0)
+                    reason (:reason receipt)
+                    fee (+ (if reason base (:cost priced)) used)]
+                (if reason
+                  (assoc receipt :ok? false :fee fee :apply (charge fee))
+                  (assoc receipt :ok? true :fee fee :datoms (:datoms priced)
+                         :apply (into (vec with-meta*) (charge fee))))))))))))
+
+(defn refusal-settlement
+  "Preserve already-consumed guard fuel when a later admission stage refuses."
+  [db {:keys [sender nonce]} schedule admission]
+  (let [r (settle db {:sender sender :nonce nonce :tx-data []} {:schedule schedule})]
+    (if (contains? admission :fuel)
+      (let [{:keys [eid balance]} (account db sender)
+            fee (+ (:fee r) (:fuel admission))]
+        (merge r (select-keys admission [:fuel :guards])
+               {:fee fee :apply (charge-tx-data db {:from-eid eid :from-balance balance
+                                                    :from-nonce (dec nonce) :fee fee})}))
+      r)))

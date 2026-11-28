@@ -1,15 +1,12 @@
 # Metered inventory transfers
 
-Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` at commit `ec81c7b0` (includes Datahike #1199).
-The runner overlays the matching Datahike source on the released JVM classes.
-The experiment lives on the development classpath. Normal Skuld consumers
-continue to resolve the release in deps.edn.
+Prepare the pinned Datahike checkout with `clojure -X:deps prep`, then run
+`bin/check-stock-fuel` to verify the signed inventory history.
 
 Run the focused admission and capacity tests from the same checkout:
 
 ```sh
-clojure -Sdeps '{:paths ["src" "dev" "test-stock" "../datahike-fuel-1958/src"]}' \
+clojure -Sdeps '{:paths ["src" "dev" "test-stock"]}' \
   -M:test -d test-stock -n skuld.inventory-test
 ```
 
@@ -158,7 +155,7 @@ as the branching factor. Each size gets a fresh file store. Each probe starts
 on a reopened connection and immediately repeats against the same database.
 
 ```sh
-clojure -Sdeps '{:paths ["src" "dev" "../datahike-fuel-1958/src"]}' \
+clojure -Sdeps '{:paths ["src" "dev"]}' \
   -M -m skuld.point-cost 512 64 2048 32768
 ```
 

@@ -1,0 +1,88 @@
+(ns skuld.change-guard-test
+  (:require [clojure.core.async :refer [<!!]]
+            [clojure.test :refer [deftest is]]
+            [datahike.api :as d]
+            [org.replikativ.geheimnis.sign :as sign]
+            [skuld.block :as block]
+            [skuld.guard :as guard]
+            [skuld.ident :as ident]
+            [skuld.ledger.account :as account]
+            [skuld.ledger.authz :as authz]
+            [urd.crypto :as crypto]))
+
+(deftest signed-guards-see-actual-changes-and-share-the-signed-budget
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+        _ (d/create-database cfg)
+        c (d/connect cfg)
+        replica-cfg (assoc cfg :store {:backend :memory :id (random-uuid)}
+                           :index-config {:branching-factor 16 :diff-buf-size 0})
+        _ (d/create-database replica-cfg)
+        replica (d/connect replica-cfg)
+        {:keys [genesis public private] sender :ns} (ident/identity!)
+        a (keyword sender "a") b (keyword sender "b")
+        chain :change-guard-test
+        seal (fn [nonce payload bytes]
+               (merge {:chain chain :sender sender :public-key public :nonce nonce
+                       :signature (crypto/bytes->base64 (<!! (sign/sign private bytes)))} payload))
+        register (fn [nonce attribute query reads]
+                   (let [reg {:guards attribute :query query :reads reads}]
+                     (seal nonce {:registration reg} (guard/registration-digest chain sender nonce reg))))
+        tx (fn [nonce ops fuel]
+             (seal nonce {:tx-data ops :fuel fuel} (authz/tx-digest chain sender nonce ops fuel)))
+        submit-with (fn [h policy envs]
+                      (let [apply! (fn [conn]
+                                     (:results (block/apply-block conn (assoc policy :chain chain)
+                                                                  {:height h :time h :commit {} :txs envs})))
+                            result (apply! c)]
+                        (is (= result (apply! replica)))
+                        result))
+        submit #(submit-with %1 {} %2)
+        lock-old '[:find ?e :in $ $delta :where [$delta ?e _ ?v :retracted] [(= ?v 7)]]
+        reject-negative (conj '[:find ?e :in $ $delta :where [$delta ?e _ _ :added]]
+                              ['?e b '?n] '[(< ?n 0)])]
+    (try
+      (doseq [conn [c replica]]
+        (doseq [schema [account/schema block/schema guard/schema
+                        (mapv #(hash-map :db/ident % :db/valueType :db.type/long
+                                         :db/cardinality :db.cardinality/one) [a b])]]
+          (d/transact conn schema))
+        (d/transact conn [{account/key-attr sender :urd.account/genesis (pr-str genesis)
+                           :urd.account/balance 1000000 :urd.account/nonce 0}]))
+      (let [[invalid ra rb created]
+            (submit 1 [(register 1 a lock-old [:urd.account/balance])
+                       (register 2 a lock-old []) (register 3 b reject-negative [b])
+                       (tx 4 [{:db/id "row" a 7 b 1}] 32)])
+            eid (d/q [:find '?e '. :where ['?e a 7]] @c)]
+        (is (= [:invalid-registration nil nil nil] (mapv :reason [invalid ra rb created])))
+        (is (= [a b] (mapv :attribute (:guards created))))
+        (is (= (:fuel created) (reduce + (map :used (:guards created)))))
+        (let [noop (tx 5 [[:db/add eid a 7]] 1)
+              [tampered ok] (submit 2 [(assoc noop :fuel 2) noop])]
+          (is (= [:bad-signature 0] ((juxt :reason :fee) tampered)))
+          (is (:ok? ok))
+          (is (empty? (:guards ok))))
+        (let [[replace retract nested negative exhausted]
+              (submit 3 [(tx 6 [{:db/id eid a 8}] 32)
+                         (tx 7 [[:db/retract eid a 7]] 32)
+                         (tx 8 [[:db/retractEntity eid]] 32)
+                         (tx 9 [[:db/add eid b -1]] 32)
+                         (tx 10 [{:db/id "fresh" a 1 b 2}] 2)])]
+          (is (= (repeat 4 :invariant-violated) (map :reason [replace retract nested negative])))
+          (is (= 4 (:fuel replace)))
+          (is (= [:out-of-fuel 2 1002] ((juxt :reason :fuel :fee) exhausted)))
+          (is (= [1 1] (mapv :used (:guards exhausted))))
+          (is (= #{[7 1]} (d/q [:find '?x '?y :where ['?e a '?x] ['?e b '?y]] @c)))
+          (is (= 10 (:nonce (account/account @c sender)))))
+        (let [[too-many] (submit 4 [(tx 11 (mapv #(hash-map :db/id (str "more-" %) a %) (range 33)) 128)])
+              [storage] (submit-with 5 {:storage-rate 1000000000}
+                                     [(tx 12 [{:db/id "cannot-store" a 8}] 8)])]
+          (is (= [:change-limit 0] ((juxt :reason :fuel) too-many)))
+          (is (= [:insufficient-storage 1] ((juxt :reason :fuel) storage)))
+          (is (= (inc (:fee (account/settle @c {:sender sender :nonce 13 :tx-data []} {})))
+                 (:fee storage)))
+          (doseq [conn [c replica]]
+            (is (= 12 (:nonce (account/account @conn sender))))
+            (is (= #{[7]} (d/q [:find '?x :where ['?e a '?x]] @conn))))))
+      (finally
+        (d/release replica) (d/delete-database replica-cfg)
+        (d/release c) (d/delete-database cfg)))))

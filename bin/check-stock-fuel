@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ -f ../datahike-fuel-1958/src/datahike/experimental/contract.clj ]] || {
-  echo "Expected the matching Datahike experiment in ../datahike-fuel-1958" >&2
-  exit 1
-}
-run=(clojure -Sdeps '{:paths ["src" "dev" "../datahike-fuel-1958/src"]}' -M -m skuld.stock-devnet)
+run=(clojure -Sdeps '{:paths ["src" "dev"]}' -M -m skuld.stock-devnet)
 dir=$(mktemp -d)
 pid=
 cleanup() {

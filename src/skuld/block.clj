@@ -399,8 +399,7 @@
       (assoc (dissoc admission :apply)
              :apply (account/charge-tx-data db {:from-eid eid :from-balance balance
                                                :from-nonce nonce :fee (:fee admission)})))
-    (account/settle db {:sender (:sender env) :nonce (:nonce env) :tx-data []}
-                    {:schedule (:schedule policy)})))
+    (account/refusal-settlement db env (:schedule policy) admission)))
 
 (defn apply-block
   "Apply one block. Returns `{:stake s :updates u :results [...]}`.

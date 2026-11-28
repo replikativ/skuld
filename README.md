@@ -113,19 +113,20 @@ Datahike checkout as described in `deps.edn`.
 
 ## Try a signed contract locally
 
-Run `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
+Run `clojure -X:deps prep` once, then `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
 identity, funds its account at local genesis, and submits a signed deployment,
-two writes and a replay. Four Tendermint validators execute the batch on
+two assertions, a retraction and a replay. Four Tendermint validators execute the batch on
 independent databases. The client verifies the quorum certificate for every
 height from genesis and replays the history to check the receipts and balance.
 The drill uses a private temporary directory for client submission and
 localhost WebSockets between validators. [Contract syntax and semantics](doc/invariants.md)
 
-The [metered inventory experiment](doc/inventory-fuel.md) shows how to publish a signed Datalog invariant, limit its fuel, and replay the ledger using a paired Datahike checkout.
+The [metered inventory experiment](doc/inventory-fuel.md) shows how to publish a signed Datalog invariant, limit its fuel, and replay the ledger using the pinned Datahike dependency.
 
 ## Running the tests
 
 ```
+clojure -X:deps prep
 clj -M:test
 ```
 
@@ -204,7 +205,7 @@ Not "untested" — *not built yet*, and the chain would behave wrongly if used:
   so splitting writes evades the bound.
 - A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
   repeatable, which is a denial-of-service lever.
-- On-chain guard deployment currently supports integer value predicates. The four-source
+- On-chain guard deployment supports metered queries over resolved assertions and retractions, as well as the original integer value predicate. The four-source
   guard and rule-program registration API is limited to trusted local installation.
 - Equivocation and unjailing are likewise unreachable from a block:
   `stake/handle-equivocation` and `stake/unjail` have no callers, so slashing

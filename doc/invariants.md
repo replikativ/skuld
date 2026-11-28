@@ -6,7 +6,44 @@ that attribute, the query runs; if it is false, the transaction is refused.
 This is datopia's model: you install an attribute, and you install the invariant
 that guards it.
 
-## Signed deployment through a block
+## Metered guards on signed Datahike transactions
+
+In the draft, run `clojure -X:deps prep` once to compile the pinned Datahike
+dependency. Install `skuld.guard/schema` at genesis. An account can register
+one immutable guard on an existing attribute in its identity namespace.
+Sign the following registration with `skuld.guard/registration-digest` and
+submit it in a `:registration` envelope. For example, protect the value 7
+from being removed by any operation, including a map replacement:
+
+```clojure
+{:guards (keyword sender "level")
+ :reads []
+ :query '[:find ?entity :in $ $delta
+          :where [$delta ?entity _ ?value :retracted]
+                 [(= ?value 7)]]}
+```
+
+The next ordinary transaction can include `:fuel 32` alongside `:tx-data`.
+Sign `(skuld.ledger.authz/tx-digest chain sender nonce tx-data 32)`.
+The four-argument signature is still valid for envelopes omitting `:fuel`;
+their guard budget is zero. A redundant assertion produces no change row.
+
+| Input or outcome | Contract semantics |
+| --- | --- |
+| `$delta` | Resolved changes of the guarded attribute. Rows are `[entity attribute value :added]` or `[entity attribute value :retracted]`. Both sides of a cardinality-one replacement are visible. |
+| `$` | Candidate post-state after applying the stamped user forms and before charging the account. Indexed reads are restricted to the registration's declared attributes from the signer's namespace. |
+| Result | Any result row refuses the business writes. Empty results allow later checks to continue. Guard bindings are read from pre-state; an installation in an earlier envelope of the same block is already effective. |
+| Ordering | Sort guards by attribute, then change rows within a guard by entity ID, operation keyword and value. Every triggered guard draws from the same signed budget. Evaluation stops on the first refusal. |
+| Limits | At most 512 fuel per transaction, eight declared read attributes and 32 changes per triggered attribute. Changes support long, resolved ref ID, string and keyword values. String and keyword spellings have the evaluator's 128-code-unit limit. |
+| Fee and receipt | Reserve the priced write plus the signed guard limit. A successful write costs the ordinary transaction fee plus one unit per unit consumed. A guard refusal spends the nonce and charges the base fee plus consumed fuel. Receipts list guards, event counts for executed queries and total fuel. Later storage or trusted-invariant refusals retain the fuel charge. |
+
+Fuel measures the contract query. Datahike still prepares the candidate report
+before these checks. The signed guard budget does not bound transaction
+expansion or the cost of discovering which attributes changed. The current
+profile exposes the candidate post-state and the per-attribute changes;
+trusted Kontor invariants have the separate four-source interface below.
+
+## Scalar value guard
 
 Start the beta chain with the same Skuld version on every validator and
 install `skuld.guard/schema` at genesis.
@@ -35,6 +72,10 @@ refusal fee and nonce change. Retractions are permitted. Existing values
 are grandfathered. Installation time is independent of the attribute's
 existing data. Evaluation walks the produced datoms, sorts the distinct
 attributes for stable receipt ordering, and looks up each binding by its indexed attribute.
+
+### Certified change-guard demo
+
+The current demo registers a metered guard that rejects negative assertions and all retractions. It checks success, both kinds of refusal, replay protection and the signed fuel receipts.
 
 The devnet runs a fixed equal-weight committee in one JVM. The client pins
 the public roster supplied by the local launcher, verifies Ed25519 precommits

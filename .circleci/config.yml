@@ -9,6 +9,7 @@ jobs:
     steps:
       - attach_workspace:
           at: /home/circleci
+      - run: clojure -X:deps prep
       - run:
           name: Run the ledger suite
           command: clojure -M:test
@@ -22,10 +23,7 @@ jobs:
       - run:
           name: Check metered contract admission and signed replay
           command: |
-            git init ../datahike-fuel-1958
-            git -C ../datahike-fuel-1958 fetch --depth=1 https://github.com/replikativ/datahike.git ec81c7b063b1c330534a0a2e6a639df82487cdd0
-            git -C ../datahike-fuel-1958 checkout --detach FETCH_HEAD
-            clojure -Sdeps '{:paths ["src" "dev" "test-stock" "../datahike-fuel-1958/src"]}' -M:test -d test-stock -n skuld.inventory-test
+            clojure -Sdeps '{:paths ["src" "dev" "test-stock"]}' -M:test -d test-stock -n skuld.inventory-test
             bin/check-stock-fuel
 
 workflows:

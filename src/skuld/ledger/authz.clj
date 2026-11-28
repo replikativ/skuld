@@ -271,9 +271,10 @@
   ordinary Ed25519 sign, rather than a reimplementation of `hasch/edn-hash`.
   The tx-data keywords ride as CBOR tag 39, the same way kabel's wire already
   carries them."
-  [chain sender nonce tx-data]
-  (let [payload {:chain chain :sender sender :nonce nonce :tx-data tx-data}]
-    (wire/signing-bytes payload)))
+  ([chain sender nonce tx-data]
+   (wire/signing-bytes {:chain chain :sender sender :nonce nonce :tx-data tx-data}))
+  ([chain sender nonce tx-data fuel]
+   (wire/signing-bytes {:chain chain :sender sender :nonce nonce :tx-data tx-data :fuel fuel})))
 
 (defn verified-author?
   "Does `signature` prove `public-key` authored this transaction?
@@ -289,7 +290,7 @@
   object is truthy. Taking the obvious `(when (<! ...))` here would admit
   every malformed signature -- the exact bypass `urd.consensus.auth/try-verify`
   documents having found."
-  [{:keys [chain sender public-key signature nonce tx-data]}]
+  [{:keys [chain sender public-key signature nonce tx-data fuel] :as envelope}]
   (go (try
         ;; `sender` is passed in, NOT derived from the public key. Deriving it
         ;; here was correct only while identity WAS the key; now a namespace is
@@ -301,7 +302,9 @@
         ;; The caller has already checked that this key is authorised for this
         ;; sender; this only asks whether the holder of the key signed.
         (true? (<! (sign/verify public-key
-                                (tx-digest chain sender nonce tx-data)
+                                (if (contains? envelope :fuel)
+                                  (tx-digest chain sender nonce tx-data fuel)
+                                  (tx-digest chain sender nonce tx-data))
                                 (crypto/base64->bytes signature))))
         (catch Exception _ false))))
 

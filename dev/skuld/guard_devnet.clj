@@ -48,26 +48,32 @@
     (let [c (d/connect cfg)]
       (doseq [schema [account/schema block/schema guard/schema
                       [{:db/ident (keyword sender "level")
-                        :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]]]
+                        :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                        :db/unique :db.unique/identity}]]]
         (d/transact c schema))
       (d/transact c [{account/key-attr sender :urd.account/genesis (pr-str genesis)
                       :urd.account/balance 10000000 :urd.account/nonce 0}])
       c)))
 
+(defn- demo-registration [attr]
+  {:guards attr :reads []
+   :query '[:find ?e :in $ $delta :where [$delta ?e _ ?v ?op]
+            (or-join [?v ?op] (and [(= ?op :added)] [(< ?v 0)]) [(= ?op :retracted)])]})
+
 (defn envelopes [id chain]
   (let [sender (:ns id)
         level (keyword sender "level")
-        registration {:guards level :query (guard/predicate-query '> 0)}
+        registration (demo-registration level)
         sign-envelope (fn [nonce data digest]
                         (merge data {:chain chain :sender sender :nonce nonce
                                      :public-key (crypto/bytes->base64 (:public id))
                                      :signature (crypto/bytes->base64 (<!! (sign/sign (:private id) digest)))}))
-        write-tx (fn [nonce n]
-                   (let [ops [{:db/id "new" level n}]]
-                     (sign-envelope nonce {:tx-data ops} (authz/tx-digest chain sender nonce ops))))
-        valid (write-tx 2 7)]
+        write-tx (fn [nonce ops]
+                   (sign-envelope nonce {:tx-data ops :fuel 16} (authz/tx-digest chain sender nonce ops 16)))
+        valid (write-tx 2 [{:db/id "new" level 7}])]
     [(sign-envelope 1 {:registration registration} (guard/registration-digest chain sender 1 registration))
-     valid (write-tx 3 -4) valid]))
+     valid (write-tx 3 [{:db/id "new" level -4}])
+     (write-tx 4 [[:db/retract [level 7] level 7]]) valid]))
 
 (defn demo-batch?
   "The socket adapter admits signed registrations and single long-valued level writes."
@@ -86,13 +92,13 @@
                         (= 32 (count (crypto/base64->bytes (:public-key env))))
                         (if registration
                           (and (= (conj common :registration) (set (keys env)))
-                               (= attr (:guards registration))
-                               (some? (guard/compile-registration registration)))
-                          (and (= (conj common :tx-data) (set (keys env)))
+                               (= registration (demo-registration attr)))
+                          (and (= (conj common :tx-data :fuel) (set (keys env))) (= 16 (:fuel env))
                                (vector? tx-data) (= 1 (count tx-data))
-                               (= #{:db/id attr} (set (keys (first tx-data))))
-                               (= "new" (:db/id (first tx-data)))
-                               (int? (get (first tx-data) attr))))))
+                               (or (= [[:db/retract [attr 7] attr 7]] tx-data)
+                                   (let [op (first tx-data)]
+                                     (and (map? op) (= #{:db/id attr} (set (keys op)))
+                                          (= "new" (:db/id op)) (int? (get op attr)))))))))
                  txs)))
          (catch Exception _ false))))
 
@@ -100,7 +106,7 @@
   (let [txs (mapv #(update % :public-key crypto/base64->bytes) (edn/read-string batch))
         result (block/apply-block c {:chain chain} {:height (inc height) :time (* 1000 (inc height))
                                                     :commit {} :txs txs})]
-    (mapv #(select-keys % [:ok? :reason :fee]) (:results result))))
+    (mapv #(select-keys % [:ok? :reason :fee :fuel :guards]) (:results result))))
 
 (defn state [c genesis]
   (let [sender (authz/namespace-for genesis)]
@@ -150,9 +156,10 @@
             (if (= n 1)
               (ensure! (= [true] (mapv :ok? results)) "Deployment failed")
               (do
-                (ensure! (= [true false false] (mapv :ok? results)) "Unexpected transaction outcomes")
-                (ensure! (= [nil :invariant-violated :bad-nonce] (mapv :reason results)) "Unexpected refusal")
-                (ensure! (= {:account {:nonce 3 :balance (- 10000000 fees)} :values #{[7]}} ledger)
+                (ensure! (= [true false false false] (mapv :ok? results)) "Unexpected transaction outcomes")
+                (ensure! (= [nil :invariant-violated :invariant-violated :bad-nonce] (mapv :reason results)) "Unexpected refusal")
+                (ensure! (= [6 5 6 nil] (mapv :fuel results)) "Unexpected guard fuel")
+                (ensure! (= {:account {:nonce 4 :balance (- 10000000 fees)} :values #{[7]}} ledger)
                          "Unexpected balance, nonce or stored value")))
             (println (pr-str {:verified-height (dec (count history)) :receipts results :state ledger}))
             (finally (d/release db)))

@@ -1,7 +1,9 @@
 (ns skuld.guard
-  "The on-chain v1 Datalog subset. A binding checks each newly asserted
-  value of one attribute. The evaluator has no host-function resolution."
-  (:require [datahike.api :as d]
+  "Signed attribute guards for resolved Datahike effects, including the
+  original scalar assertion predicate."
+  (:require [clojure.edn :as edn]
+            [datahike.experimental.contract :as contract]
+            [datahike.api :as d]
             [hasch.core :as hasch]))
 
 (def schema
@@ -10,6 +12,8 @@
    {:db/ident :invariant/v1-operator :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one}
    {:db/ident :invariant/v1-bound :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :invariant/change-query :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}])
 
 (def ^:private comparisons {'< < '<= <= '= = '>= >= '> >})
@@ -37,7 +41,7 @@
        :invariant/v1-bound (long (last call))})))
 
 (defn binding-for [db attr]
-  (d/q '[:find (pull ?e [:invariant/v1-operator :invariant/v1-bound]) .
+  (d/q '[:find (pull ?e [:invariant/v1-operator :invariant/v1-bound :invariant/change-query]) .
          :in $ ?attr :where [?e :invariant/v1-attribute ?attr]] db attr))
 
 (defn violations [db datoms]
@@ -51,3 +55,60 @@
                                             ((comparisons (symbol (name v1-operator))) v v1-bound)))))
                            changes))]
       {:attribute attr})))
+
+(def max-fuel 512)
+
+(defn compile-change-registration [db {:keys [guards reads query] :as reg}]
+  (when (and (= #{:guards :reads :query} (set (keys reg)))
+             (qualified-keyword? guards) (<= (count (str guards)) 128)
+             (#{:db.type/long :db.type/ref :db.type/string :db.type/keyword}
+              (get-in (:schema db) [guards :db/valueType]))
+             (vector? reads) (<= (count reads) 8)
+             (every? #(and (qualified-keyword? %) (= (namespace guards) (namespace %))
+                           (contains? (:schema db) %)) reads)
+             (= (count reads) (count (distinct reads))))
+    (try
+      (contract/admit contract/version-2 query (set reads) 4 (:schema db))
+      {:invariant/v1-attribute guards
+       :invariant/change-query (binding [*print-readably* true *print-length* nil *print-level* nil *print-meta* false]
+                                 (pr-str [reads query]))}
+      (catch Exception _ nil))))
+
+(defn- check-changes [after attr changes stored remaining]
+  (cond
+    (> (count changes) 32) {:status :change-limit :used 0}
+    (not-every? (fn [[_ _ v]] (or (int? v)
+                                  (and (or (keyword? v) (string? v))
+                                       (<= (count (str v)) 128)))) changes)
+    {:status :value-limit :used 0}
+    :else
+    (let [[reads query] (edn/read-string stored)
+          rows (->> changes
+                    (map (fn [[e _ v _ added?]] [e attr v (if added? :added :retracted)]))
+                    (sort-by (juxt first last #(nth % 2)))
+                    vec)
+          r (try
+              (contract/execute contract/version-2 query (set reads) 4 after rows remaining)
+              (catch clojure.lang.ExceptionInfo e
+                ;; An index or schema change can invalidate a previously admitted program.
+                (if (= :contract/unsupported (:error (ex-data e)))
+                  {:status :invalid-guard :used 0}
+                  (throw e))))]
+      (cond-> (select-keys r [:status :used :events])
+        (and (= :ok (:status r)) (seq (:rows r))) (assoc :status :invariant-violated)))))
+
+(defn evaluate-changes
+  "Run installed guards against candidate datoms in stable attribute order.
+   All guards share the ordinary transaction's signed budget."
+  [{:keys [db-before db-after tx-data]} budget]
+  (when (contains? (:schema db-before) :invariant/change-query)
+    (let [groups (group-by second tx-data)]
+      (reduce
+       (fn [receipt attr]
+         (if-let [stored (:invariant/change-query (binding-for db-before attr))]
+           (let [r (check-changes db-after attr (groups attr) stored (- budget (:fuel receipt 0)))
+                 result (-> receipt (update :fuel (fnil + 0) (:used r))
+                            (update :guards (fnil conj []) (assoc r :attribute attr)))]
+             (if (= :ok (:status r)) result (reduced (assoc result :reason (:status r)))))
+           receipt))
+       {} (sort (keys groups))))))

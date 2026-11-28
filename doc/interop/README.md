@@ -35,6 +35,10 @@ pip install cbor2 cryptography
 python3 doc/interop/client.py
 ```
 
+For a metered ordinary transaction, also include the integer `:fuel` in the
+canonical CBOR map before signing. Its range is 0 through 512. Omitting it
+preserves the original signing bytes and supplies a zero contract budget.
+
 ## Three things to get right
 
 **Keywords are CBOR tag 39.** A Clojure keyword rides as the registered

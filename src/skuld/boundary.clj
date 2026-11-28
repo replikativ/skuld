@@ -44,6 +44,7 @@
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]
+            [skuld.guard :as guard]
             [skuld.invariant :as inv]))
 
 (defn admit
@@ -55,13 +56,17 @@
 
   Returns `{:ok? bool :reason kw :fee n :apply [...] :violations [...]}`."
   [conn {:keys [chain schedule] :or {schedule cost/default-schedule} :as _policy}
-   {:keys [sender public-key signature nonce tx-data] :as envelope}]
+   {:keys [sender public-key] :as envelope}]
   (let [db (deref conn)]
     (cond
       ;; The chain the sender signed for must be the chain we are. Compared
       ;; against node config, never against the envelope's own claim.
       (not= chain (:chain envelope))
       {:ok? false :reason :wrong-chain :fee 0 :apply []}
+
+      (and (contains? envelope :fuel)
+           (not (and (nat-int? (:fuel envelope)) (<= (:fuel envelope) guard/max-fuel))))
+      {:ok? false :reason :invalid-fuel :fee 0 :apply []}
 
       ;; The genesis is read from the ACCOUNT, not from the envelope: it is
       ;; ~320 bytes against a 32-byte key, it changes only on rotation, and
@@ -85,13 +90,11 @@
 
       ;; Charged nothing: a bad signature names no account we can debit, so a
       ;; fee would be taken from whoever the forger claimed to be.
-      (not (<!! (authz/verified-author?
-                 {:chain chain :sender sender :public-key public-key
-                  :signature signature :nonce nonce :tx-data tx-data})))
+      (not (<!! (authz/verified-author? envelope)))
       {:ok? false :reason :bad-signature :fee 0 :apply []}
 
       :else
-      (let [settled (account/settle db {:sender sender :nonce nonce :tx-data tx-data}
+      (let [settled (account/settle db envelope
                                     {:schedule schedule})]
         (if-not (:ok? settled)
           settled
@@ -105,13 +108,7 @@
                      ;; has already ordered.
                      (catch Throwable _ [{:attribute :invariant/threw}]))]
             (if (seq vs)
-              (let [refused (account/settle db {:sender sender :nonce nonce :tx-data []}
-                                            {:schedule schedule})]
-                {:ok? false :reason :invariant-violated
-                 :violations (mapv :attribute vs)
-                 ;; The fee ACTUALLY debited, not the base fee. Reporting the
-                 ;; base while applying the priced refusal left any consumer
-                 ;; reconciling on `:fee` off by a per-transaction constant.
-                 :fee (:fee refused)
-                 :apply (:apply refused)})
+              (let [refused (account/refusal-settlement db envelope schedule settled)]
+                (assoc refused :ok? false :reason :invariant-violated
+                       :violations (mapv :attribute vs)))
               settled)))))))

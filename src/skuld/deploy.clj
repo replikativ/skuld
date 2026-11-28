@@ -393,18 +393,21 @@
   (or (= (namespace a) sender)
       (contains? (set system-writers) sender)))
 
-(defn- install-value-guard [db registration balance base charge]
+(defn- install-attribute-guard [db registration balance base charge]
   (let [attr (:guards registration)
-        binding (guard/compile-registration registration)
+        binding (or (guard/compile-registration registration)
+                    (guard/compile-change-registration db registration))
         cost (:base fees)
         refusal (fn [reason] {:ok? false :reason reason :fee base :apply (charge base)})]
     (cond
       (or (nil? binding)
           (not (contains? (:schema db) :invariant/v1-attribute))
-          (not= :db.type/long (get-in (:schema db) [attr :db/valueType])))
+          (if (:invariant/change-query binding)
+            (not (contains? (:schema db) :invariant/change-query))
+            (not= :db.type/long (get-in (:schema db) [attr :db/valueType]))))
       (refusal :invalid-registration)
 
-      (:invariant/v1-operator (guard/binding-for db attr))
+      (guard/binding-for db attr)
       (refusal :already-guarded)
 
       (> cost balance)
@@ -458,7 +461,7 @@
               {:ok? false :reason :may-not-guard-that-attribute :fee base :apply (charge base)}
 
               live?
-              (install-value-guard db registration balance base charge)
+              (install-attribute-guard db registration balance base charge)
 
               :else
               (if-let [bad (validate registration)]
@@ -477,6 +480,6 @@
   (admit-registration* false db policy envelope))
 
 (defn admit-block-registration
-  "Signed installation of a restricted v1 value guard."
+  "Signed installation of an immutable attribute guard."
   [db policy envelope]
   (admit-registration* true db policy envelope))
