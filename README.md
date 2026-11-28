@@ -102,8 +102,15 @@ Each corresponds to a bug this codebase actually shipped and fixed.
 
 ## Setting up
 
-The beta language and signing SDK are on this draft branch. From a separate
-Clojure project, add a checkout of this branch to `deps.edn`:
+To review the current guard language and signing SDK, clone the repository and run the ticket example from `main`.
+
+```sh
+git clone https://github.com/replikativ/skuld.git
+cd skuld/examples/tickets
+clojure -M -m tickets
+```
+
+To use the same checkout from a sibling Clojure project, add it to your `deps.edn`:
 
 ```clojure
 {:deps {org.replikativ/skuld {:local/root "../skuld"}}}
@@ -122,7 +129,7 @@ Skuld uses the metered contract API from Datahike 0.8.1961 and the transition AP
 ;; confirmed result as :replaces when signing a later guard revision.
 ```
 
-Run `clojure -M -m tickets` from [the ticketing example](examples/tickets) to fund two accounts, install and replace a guard, verify acceptance and refusal, and transfer a shared row with the recipient’s countersignature.
+The [ticketing example](examples/tickets) funds two accounts, installs and replaces a guard, verifies acceptance and refusal, and transfers a shared row with the recipient’s countersignature.
 
 The signer contains the operational key. Keep the identity's rotation key and
 revocation secret offline. The local devnet below demonstrates transport and
