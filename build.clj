@@ -36,8 +36,8 @@
                              [:url "https://github.com/replikativ/skuld"]
                              [:licenses
                               [:license
-                               [:name "MIT License"]
-                               [:url "https://opensource.org/license/mit/"]]]]})
+                               [:name "Apache License, Version 2.0"]
+                               [:url "https://www.apache.org/licenses/LICENSE-2.0"]]]]})
     (b/copy-dir {:src-dirs ["src"] :target-dir class-dir})
     (b/copy-file {:src "LICENSE" :target (str class-dir "/META-INF/LICENSE")})
     (b/jar {:class-dir class-dir :jar-file jf})

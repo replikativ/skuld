@@ -254,4 +254,4 @@ doc/interop/          a client in Python, sharing no code with skuld
 
 ## License
 
-Copyright © 2026 Christian Weilbach. Distributed under the MIT License.
+Copyright © 2026 Christian Weilbach. Distributed under the [Apache License, Version 2.0](LICENSE).
