@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` (commit `2773d7f9`, based on Datahike 0.8.1958).
+named `datahike-fuel-1958` (commit `422b3aa4`, based on Datahike 0.8.1958).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
@@ -57,8 +57,9 @@ of violating legs. The signed postings supply the outer relation. For each
 posting, the executor looks up the account key in AVET. A missing account
 violates the guard. For a known account, it probes EAVT for the optional
 commodity. An untyped account accepts any admitted commodity. A typed
-account requires equality. The focused engine test compares this fixed plan
-with ordinary Datalog evaluation.
+account requires equality. Skuld implements the predicate and posting loop. Its focused test compares
+the result with ordinary Datalog evaluation. Datahike supplies the metered
+lookup operations for unique AVET keys and cardinality-one EAVT attributes.
 
 Each posting, point lookup, matched datom and commodity comparison costs one
 unit. The unit counts logical work independently of storage pages and cache
@@ -72,6 +73,36 @@ state. The signed order fixes the point where the budget runs out.
 | Unknown account | 1 | 1 | 0 | 0 | 1,002 |
 
 Only the accepted request writes a posting journal entry.
+
+## Storage work per point lookup
+
+From this checkout run the following twice, first with 512 and then with 16
+as the branching factor. Each size gets a fresh file store. Each probe starts
+on a reopened connection and immediately repeats against the same database.
+
+```sh
+clojure -Sdeps '{:paths ["src" "dev" "../datahike-fuel-1958/src"]}' \
+  -M -m skuld.point-cost 512 64 2048 32768
+```
+
+The table counts persistent-set storage cache misses that fetched an index
+node during the probe. Each cell gives reads for a unique-key lookup (AVET)
+and an entity/attribute lookup (EAVT). Hits and interior misses gave the same
+read counts for each index. Each immediate repeat fetched zero nodes.
+
+| Entities | Branching factor 512 (AVET / EAVT) | Branching factor 16 (AVET / EAVT) |
+| ---: | ---: | ---: |
+| 64 | 1 / 1 | 2 / 3 |
+| 2,048 | 2 / 2 | 4 / 4 |
+| 32,768 | 2 / 2 | 5 / 5 |
+
+The receipt always charged one unit for a miss and two for a hit. A deeper
+tree can therefore increase storage work at the same fee. The fixture uses
+short fixed-width keys, current snapshots and unbuffered persistent sets.
+Node fetches exclude connection startup and do not measure bytes, physical
+disk reads, or elapsed time. Treat the counts as observations for these
+fixtures. A physical-work guarantee needs explicit limits on state and
+encoded node size as well as a per-command probe limit.
 
 ## What the runner verifies
 

@@ -14,8 +14,18 @@
               :query query/delta-sum-query :accept :every-sum-zero})
 (defn program-digest [p] (crypto/bytes->hex (byte-array (hasch/edn-hash p))))
 (def digest (program-digest program))
+(def commodity-match-query
+  "Violating posting IDs. An existing untyped account accepts any commodity."
+  '[:find ?leg :in $ $postings
+    :where [$postings ?leg ?key ?posted]
+    (or-join [?key ?posted]
+             (and [(identity ?posted) _] (not [_ :invariant.stock/account-key ?key]))
+             (and [?account :invariant.stock/account-key ?key]
+                  [?account :invariant.stock/account-commodity ?actual]
+                  [(not= ?actual ?posted)]))])
+
 (def match-program {:language :skuld/commodity-match-v1 :meter :datahike/index-fuel-v1
-                    :query query/commodity-match-query :accept :no-violations})
+                    :query commodity-match-query :accept :no-violations})
 (def match-digest (program-digest match-program))
 (def locations #{:source :transit :destination})
 (def commodities #{:bolts :nuts})
@@ -101,6 +111,22 @@
               (assoc receipt :writes (conj (vec balances)
                                            {:db/id "datahike.tx" :invariant.stock/movements (pr-str legs)})))))))))
 
+(defn metered-commodity-query [query-form db rows fuel]
+  (when-not (= commodity-match-query query-form)
+    (throw (ex-info "Unsupported commodity query" {})))
+  (query/metered-point-plan
+   db fuel #{:posting :compare}
+   (fn [charge! point]
+     (reduce (fn [violations [leg key posted]]
+               (charge! :posting)
+               (if-let [account (point :avet [:invariant.stock/account-key key])]
+                 (if-let [commodity (point :eavt [(nth account 0) :invariant.stock/account-commodity])]
+                   (do (charge! :compare)
+                       (if (= posted (nth commodity 2)) violations (conj violations [leg])))
+                   violations)
+                 (conj violations [leg])))
+             #{} rows))))
+
 (defn- post [db sender {:keys [resource postings fuel]}]
   (let [binding (fetch db :invariant.stock/resource resource)]
     (if-not (= sender (:invariant.stock/match-operator binding))
@@ -110,7 +136,7 @@
             _ (when-not (= match-digest (:invariant.stock/digest published) (program-digest code))
                 (throw (ex-info "Installed posting guard disagrees with its pinned digest" {})))
             rows (mapv (fn [i [account commodity]] [i account commodity]) (range) postings)
-            result (query/metered-commodity-query (:query code) db rows fuel)
+            result (metered-commodity-query (:query code) db rows fuel)
             receipt {:contract match-digest :fuel (:used result) :events (:events result)}]
         (cond
           (= :out-of-fuel (:status result)) (assoc receipt :reason :out-of-fuel)
