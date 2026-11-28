@@ -1,7 +1,7 @@
 # Metered inventory transfers
 
 Run `bin/check-stock-fuel` with the Datahike experiment in a sibling checkout
-named `datahike-fuel-1958` (commit `43da3001`, based on Datahike 0.8.1958).
+named `datahike-fuel-1958` at commit `7aaca062` (includes Datahike #1199).
 The runner overlays the matching Datahike source on the released JVM classes.
 The experiment lives on the development classpath. Normal Skuld consumers
 continue to resolve the release in deps.edn.
@@ -12,6 +12,23 @@ Run the focused admission and capacity tests from the same checkout:
 clojure -Sdeps '{:paths ["src" "dev" "test-stock" "../datahike-fuel-1958/src"]}' \
   -M:test -d test-stock -n skuld.inventory-test
 ```
+
+## Which Datalog can a publisher deploy?
+
+| Registration | Query and result | Evaluation context |
+| --- | --- | --- |
+| Signed value guard v1 | A scalar find on `?value` with one of `< <= = >= >` and one signed integer bound | Newly asserted values of the guarded attribute. The host stores the operator and bound. |
+| Stock transfer v2 | The fixed grouped sum shown below, with one conserved total per commodity | Four columns per proposed leg. The host checks conservation and resulting balances. |
+| Posting guard v2 | A publisher-supplied contract-v1 relation query. Any result row refuses the posting. | Three columns per posting: leg index, account key and posted commodity. Reads must be declared and are limited to account key and account commodity. |
+| Trusted genesis invariant | Kontor-compatible four-source transition query | Genesis configuration supplies the code. This evaluator has a separate trust and accounting model. |
+
+The experimental posting guard is the extensible metered entry point.
+Publishers may use indexed joins, comparisons, local negation, disjunction
+and grouped projection within the declared read set. The host supplies
+the signed input relation and applies the result. Publishing a guard does
+not grant read access to arbitrary ledger attributes. See the
+[Datahike grammar and event schedule](https://github.com/replikativ/datahike/blob/7aaca062/doc/contract-datalog.md)
+and [Skuld value-guard registration](invariants.md).
 
 ## What is signed
 
