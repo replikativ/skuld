@@ -183,6 +183,12 @@ operator incentives work. Skuld has no live consensus-switch operation.
 
 ## Tendermint integration
 
+A new operator can fund a fresh identity, register its own consensus key, and
+enter the Tendermint committee through stake. Run `bin/check-validator-join`
+to see four incumbents admit a fifth validator whose vote is required for the
+next commit. The joining node checks certified history from genesis against an
+independent checkpoint. [SDK and operator workflow](doc/validator-join.md)
+
 The four-validator socket demo uses a fixed committee. Each validator signs
 Tendermint votes as well as network envelopes, verifies the content ID and
 schema of every proposed demo transaction, and stores consensus history in a

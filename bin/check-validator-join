@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+clojure -Sdeps '{:paths ["src" "dev"]}' -M -m skuld.validator-join "$dir"

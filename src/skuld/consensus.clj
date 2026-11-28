@@ -58,9 +58,21 @@
   through a simulated cluster, because it is the one trigger that needs no
   sender."
   (:require [skuld.block :as block]
+            [urd.crypto :as crypto]
             [skuld.ledger.stake :as stake]
             [urd.consensus.node :as node]
             [urd.consensus.algorithms.tendermint :as tm]))
+
+(defn- with-committee [driver state]
+  (if (get-in driver [:policy :require-consensus-key?])
+    (let [;; Keep departing keys through the proposal that activates removal.
+          ids (into (set (keys (:last-set state))) (map :id (:last-validator-updates state)))
+          keys-by-id (into {} (for [id ids]
+                                (let [key (get-in state [:validators id :consensus-key])]
+                                  (when-not key (throw (ex-info "Missing registered consensus key" {:id id})))
+                                  [id (crypto/base64->bytes key)])))]
+      (assoc driver :announced-powers (:last-set state) :consensus-keys keys-by-id))
+    driver))
 
 (defn driver
   "A node's ledger-side state: its connection, its policy, and the updates its
@@ -70,12 +82,12 @@
   previous set to diff against, and `stake/commit-set` adopts the genesis set
   as the baseline precisely so that the first block emits nothing."
   [conn policy]
-  (let [{:keys [height last-validator-updates]}
+  (let [{:keys [height last-validator-updates] :as state}
         (block/load-stake @conn (:stake-params policy stake/default-params))]
     (when (and (pos? height) (nil? last-validator-updates))
       (throw (ex-info "Restore height-matched validator updates before reopening this ledger"
                       {:height height})))
-    {:conn conn :policy policy :height height :pending (vec last-validator-updates)}))
+    (with-committee {:conn conn :policy policy :height height :pending (vec last-validator-updates)} state)))
 
 (defn apply!
   "Apply `block` and carry forward whatever validator updates it produced.
@@ -91,7 +103,7 @@
   until something else happened."
   [{:keys [conn policy] :as d} block]
   (let [result (block/apply-block conn policy block)]
-    [(assoc d :height (:height block) :pending (get-in result [:stake :last-validator-updates]))
+    [(with-committee (assoc d :height (:height block) :pending (get-in result [:stake :last-validator-updates])) (:stake result))
      result]))
 
 (defn value

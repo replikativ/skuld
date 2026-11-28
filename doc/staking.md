@@ -14,13 +14,16 @@ Solana is the precedent: its Stake Program was a builtin inside the validator
 and is now an ordinary program, so the runtime *reads* staking state rather than
 owning it.
 
-## Three operations
+## Staking intents
 
 | op | extra fields | refuses on |
 |---|---|---|
-| `:create-validator` | `commission-num`, `commission-den` | `:validator-exists`, `:bad-commission`, `:not-your-namespace` |
+| `:fund-account` | `recipient-genesis`, `amount` | Invalid identity, nonpositive amount, insufficient spendable funds, receiver balance overflow |
+| `:create-validator` | `commission-num`, `commission-den`, consensus key and proof on keyed chains | `:validator-exists`, `:bad-commission`, `:not-your-namespace`, `:invalid-consensus-key` |
 | `:delegate` | `amount` | `:no-such-validator`, `:bad-amount`, `:insufficient-balance` |
 | `:undelegate` | `amount` | `:no-such-validator`, `:no-delegation`, `:bad-amount` |
+
+Operators can also submit `:unjail` and `:withdraw-commission`. Delegators can submit `:withdraw-rewards`. The [validator join guide](validator-join.md) shows the signed funding and registration forms and the activation boundary.
 
 A validator id **is** its operator's namespace, so you can only create one for
 yourself — otherwise operator ids could be squatted before their owners

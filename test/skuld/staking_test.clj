@@ -16,6 +16,8 @@
             [skuld.ledger.stake :as stake]
             [skuld.block :as block]
             [skuld.ident :as ident]
+            [skuld.client :as client]
+            [urd.consensus.attest :as attest]
             [skuld.staking :as staking]))
 
 (def ^:private chain :staking-test)
@@ -353,3 +355,31 @@
       (is (> (balance bob) (- b f1 f3)))
       (is (zero? (get-in out [:stake :validators v :commission-pool])))
       (is (zero? (:difference (block/reconcile-supply @c 20000000)))))))
+
+(deftest open-account-funding-and-key-registration
+  (let [alice (kp) bob (kp) voter (<!! (attest/generate-keypair))
+        conn (conn! [alice]) strict (assoc policy :require-consensus-key? true)
+        fund (fn [n amount] (client/fund-account alice chain n (:genesis bob) amount))
+        registration (client/register-validator bob chain 1 voter 0 1)
+        form (first (:tx-data registration))]
+    (try
+      (let [b (block! conn strict 1 [(fund 1 1) (fund 2 6000000) (fund 3 20000000)])]
+        (is (= [true true false] (mapv :ok? (:intents b))))
+        (is (= :insufficient-balance (:reason (last (:intents b)))))
+        (is (= 6000001 (:balance (account/account @conn (:ns bob))))))
+      (let [bad-chain (first (:tx-data (client/register-validator bob :another-chain 1 voter 0 1)))
+            foreign (assoc form :urd.stake.intent/validator (:ns alice))
+            stolen (assoc foreign :urd.stake.intent/validator (:ns bob)
+                          :urd.stake.intent/key-proof
+                          (:urd.stake.intent/key-proof (first (:tx-data (client/register-validator alice chain 1 voter 0 1)))))
+            cases [(dissoc form :urd.stake.intent/key-proof) bad-chain foreign stolen form form]
+            blocks (mapv (fn [nonce intent]
+                           (block! conn strict (inc nonce) [(client/sign-write bob chain nonce [intent])]))
+                         (range 1 7) cases)]
+        (is (= [:invalid-consensus-key :invalid-consensus-key :not-your-namespace
+                :invalid-consensus-key nil :validator-exists]
+               (mapv #(get-in % [:intents 0 :reason]) blocks))
+            (pr-str (mapv :results blocks)))
+        (is (= (:urd.stake.intent/consensus-key form)
+               (get-in (last blocks) [:stake :validators (:ns bob) :consensus-key]))))
+      (finally (d/release conn)))))

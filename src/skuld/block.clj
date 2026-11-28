@@ -603,9 +603,9 @@
         ;;     balance function and returns the debits for the caller to
         ;;     transact, so two validators applying the same block cannot
         ;;     disagree through the database.
-        {st2b :state debits :debits intent-results :results}
+        {st2b :state debits :debits intent-results :results recipient-identities :recipient-identities}
         (staking/apply-intents st2 (fn [ns] (storage/spendable @conn ns (:storage-rate policy storage/default-rate)))
-                               @intents)
+                               @intents (assoc policy :liquid-balance #(:balance (account/account @conn %) 0)))
         [matured payouts]
         (reduce (fn [[st payouts] [delegator validator]]
                   (let [pair [delegator validator]
@@ -615,7 +615,11 @@
                     [updated (cond-> payouts (pos? amount) (update delegator (fnil + 0) amount))]))
                 [st2b {}] (sort-by pr-str (keys (:unbonding st2b))))
         movements (merge-with + payouts (update-vals debits -))
-        balances (mapcat (fn [[sender amount]] (account/credit-tx-data @conn sender amount))
+        balances (mapcat (fn [[sender amount]]
+                           (let [genesis (get recipient-identities sender)]
+                             (if (and genesis (nil? (account/account @conn sender)))
+                               (account/credit-tx-data @conn sender amount genesis)
+                               (account/credit-tx-data @conn sender amount))))
                          (sort-by key movements))
 
         ;; 4. Set changes AFTER everything that can alter stake.
@@ -676,7 +680,7 @@
         id (crypto/bytes->hex (byte-array (hasch/edn-hash
                                           [(wire/encode-envelope
                                             (select-keys policy [:chain :schedule :storage-rate :epoch-length
-                                                                 :stake-params :application-id]))
+                                                                 :stake-params :application-id :require-consensus-key?]))
                                            height time commit frames])))]
     (locking conn
       (initialize-storage! conn)
