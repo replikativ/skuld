@@ -2,13 +2,11 @@
 
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
 
+        org.replikativ/boring {:mvn/version "0.1.31"}
         org.replikativ/urd {:mvn/version "0.1.20"}
         org.replikativ/netz {:mvn/version "0.1.104"}
-        org.replikativ/datahike {:mvn/version "0.8.1958"}
-
-        ;; Invariants: the Datalog guard machinery skuld's contracts are
-        ;; written in. Released; the local root it used to carry is not needed.
-        org.replikativ/kontor {:mvn/version "0.1.36"}
+        org.replikativ/datahike {:mvn/version "0.8.1961"}
+        org.replikativ/kontor {:mvn/version "0.1.42"}
 
         ;; Registration needs `parse`'s 2-arity `:implicit-rules?` option, so a
         ;; query can call the rules it declared without binding `%` itself.

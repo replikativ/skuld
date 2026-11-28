@@ -124,7 +124,7 @@
   under `urd.stake`."
   [ns* root]
   (or (= ns* root)
-      (.startsWith ^String ns* (str root "."))))
+      (and ns* (.startsWith ^String ns* (str root ".")))))
 
 (defn protocol-attribute?
   "Is `attr` part of the ledger's own bookkeeping?
@@ -157,7 +157,7 @@
 
   An allowlist instead of an identity exemption. Anything else on the
   transaction entity is refused."
-  #{:db/txInstant :urd/sender :urd/fee})
+  #{:db/txInstant :urd/sender :urd/fee :db.valid/from :db.valid/to})
 
 (def tx-entity-ids
   "Every id datahike reads as \"the transaction entity\".

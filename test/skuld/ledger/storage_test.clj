@@ -86,11 +86,10 @@
            (storage/check {:balances {alice 10000} :usage {alice 1000} :rate 100}))
         "100,000 required against 10,000 held -- and the shortfall is named")))
 
-(deftest bonded-stake-counts-toward-storage
-  (testing "staking your tokens must not cost you your data, or the two
-            incentives fight. NEAR counts locked stake for the same reason."
-    (is (empty? (storage/check {:balances {alice 0} :bonded {alice 100000}
-                                :usage {alice 100} :rate 100})))))
+(deftest only-liquid-balance-backs-storage
+  (is (= {alice 10000}
+         (storage/check {:balances {alice 0} :bonded {alice 100000}
+                         :usage {alice 100} :rate 100}))))
 
 (deftest freeing-bytes-makes-tokens-spendable-again
   (testing "the whole release mechanism, with no refund path involved."

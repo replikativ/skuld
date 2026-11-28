@@ -109,6 +109,7 @@
             [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto]
             [skuld.ledger.cost :as cost]
+            [skuld.wire :as envelope-wire]
             [urd.wire :as wire]))
 
 (def key-namespace-length
@@ -271,39 +272,65 @@
   ordinary Ed25519 sign, rather than a reimplementation of `hasch/edn-hash`.
   The tx-data keywords ride as CBOR tag 39, the same way kabel's wire already
   carries them."
-  [chain sender nonce tx-data]
-  (let [payload {:chain chain :sender sender :nonce nonce :tx-data tx-data}]
-    (wire/signing-bytes payload)))
+  ([chain sender nonce tx-data]
+   (wire/signing-bytes {:chain chain :sender sender :nonce nonce :tx-data tx-data}))
+  ([chain sender nonce tx-data fuel]
+   (wire/signing-bytes {:chain chain :sender sender :nonce nonce :tx-data tx-data :fuel fuel})))
+
+(defn write-payload [envelope]
+  (select-keys envelope [:chain :sender :nonce :tx-data :fuel :storage-terms]))
+
+(defn offered-write-bytes [envelope]
+  (wire/signing-bytes (write-payload envelope)))
+
+(defn acceptance-bytes [envelope recipient]
+  (wire/signing-bytes {:kind :skuld/accept-storage :recipient recipient
+                       :write (write-payload envelope)}))
+
+(defn valid-storage-terms? [terms]
+  (and (map? terms) (<= 1 (count terms) 8)
+       (every? (fn [[recipient limit]] (and (key-namespace? recipient) (nat-int? limit))) terms)))
+
+(defn valid-acceptances?
+  "Check every declared recipient against its on-chain identity. A missing
+   countersignature leaves the primary sender's nonce available."
+  [envelope genesis-for]
+  (go
+    (try
+      (let [terms (:storage-terms envelope) proofs (:storage-signatures envelope)]
+        (and (valid-storage-terms? terms) (map? proofs) (= (set (keys terms)) (set (keys proofs)))
+             (loop [[owner & more] (sort (keys terms))]
+               (if-not owner true
+                 (let [{:keys [public-key signature]} (get proofs owner)]
+                   (and (bytes? public-key) (= 32 (alength ^bytes public-key))
+                        (string? signature) (<= (count signature) 88)
+                        (authorised? (genesis-for owner) public-key owner)
+                        (true? (<! (sign/verify public-key (acceptance-bytes envelope owner)
+                                                (crypto/base64->bytes signature))))
+                        (recur more)))))))
+      (catch Exception _ false))))
+
+(defn verify-payload
+  "Return the decoded signed payload or a stable refusal on a channel."
+  [{:keys [chain sender public-key signature nonce tx-data fuel] :as envelope}]
+  (go
+    (try
+      (let [payload (offered-write-bytes envelope)]
+        (cond
+          (> (alength ^bytes payload) envelope-wire/max-envelope-bytes)
+          {:reason :wire-limit}
+
+          (and (string? signature) (<= (count signature) 88)
+               (true? (<! (sign/verify public-key payload (crypto/base64->bytes signature)))))
+          {:payload (envelope-wire/decode-frame payload envelope-wire/max-envelope-bytes)}
+
+          :else {:reason :bad-signature}))
+      (catch Exception _ {:reason :bad-signature}))))
 
 (defn verified-author?
-  "Does `signature` prove `public-key` authored this transaction?
-
-  Returns a CHANNEL of a boolean, because Ed25519 verification is
-  channel-returning on both platforms -- ClojureScript's Web Crypto is
-  promise-based, and geheimnis gives the JVM the same contract so one
-  implementation serves both. This is the same reason `urd.consensus.auth`
-  lives at the network edge and not inside a `step`.
-
-  `true?` and not truthiness: geheimnis puts an ExceptionInfo ON the channel
-  for a malformed key or signature rather than throwing, and an exception
-  object is truthy. Taking the obvious `(when (<! ...))` here would admit
-  every malformed signature -- the exact bypass `urd.consensus.auth/try-verify`
-  documents having found."
-  [{:keys [chain sender public-key signature nonce tx-data]}]
-  (go (try
-        ;; `sender` is passed in, NOT derived from the public key. Deriving it
-        ;; here was correct only while identity WAS the key; now a namespace is
-        ;; the hash of a genesis record and one genesis may authorise several
-        ;; operational keys, so the digest must cover the namespace the client
-        ;; actually signed for. Recomputing it from the key silently produced a
-        ;; different digest and every signature read as invalid.
-        ;;
-        ;; The caller has already checked that this key is authorised for this
-        ;; sender; this only asks whether the holder of the key signed.
-        (true? (<! (sign/verify public-key
-                                (tx-digest chain sender nonce tx-data)
-                                (crypto/base64->bytes signature))))
-        (catch Exception _ false))))
+  "Verify the ordinary transaction signature. Returns a channel of boolean."
+  [envelope]
+  (go (some? (:payload (<! (verify-payload envelope))))))
 
 (defn admit
   "Decide whether to accept a signed transaction, and at what price.
@@ -349,7 +376,7 @@
         (let [priced (cost/price schedule db tx-data)]
           (cond
             (:error priced)
-            (assoc priced :ok? false :reason :malformed)
+            (assoc priced :ok? false :reason (cost/refusal-reason priced))
 
             :else
             (let [vs (scope-violations {:sender sender :system-writers system-writers}

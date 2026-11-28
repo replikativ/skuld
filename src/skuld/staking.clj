@@ -57,8 +57,7 @@
   keying delegations by it therefore costs nothing and gives every delegation
   an owner the protocol can already authenticate. `skuld.ledger.stake` keeps
   delegator ids opaque, so it needs no change to accept them."
-  (:require [skuld.ledger.account :as account]
-            [skuld.ledger.stake :as stake]))
+  (:require [skuld.ledger.stake :as stake]))
 
 (def schema
   [{:db/ident :urd.stake.intent/op
@@ -93,7 +92,7 @@
   whole state machine of its own. Undelegate-then-delegate is the same thing
   at the cost of an unbonding period, and adding the fast path before the slow
   one works is how the hard part gets skipped."
-  #{:create-validator :delegate :undelegate})
+  #{:create-validator :delegate :undelegate :withdraw-rewards :withdraw-commission :unjail})
 
 (defn intents
   "The intents in `datoms`, as maps, in a deterministic order.
@@ -172,14 +171,36 @@
           :else {:state (stake/create-validator state validator (commission-of intent))
                  :ok? true})
 
+        :withdraw-rewards
+        (if (get-in state [:delegations [sender validator]])
+          (let [[st reward] (stake/withdraw-rewards state sender validator)]
+            {:state st :credit reward :ok? true})
+          (refuse :no-delegation))
+
+        :withdraw-commission
+        (cond
+          (not= sender validator) (refuse :not-your-namespace)
+          (nil? (get-in state [:validators validator])) (refuse :no-such-validator)
+          :else (let [commission (get-in state [:validators validator :commission-pool])]
+                  {:ok? true :credit commission
+                   :state (-> state (assoc-in [:validators validator :commission-pool] 0)
+                              (update-in [:validators validator :outstanding] - commission))}))
+
+        :unjail
+        (cond
+          (not= sender validator) (refuse :not-your-namespace)
+          (not (get-in state [:validators validator :jailed?])) (refuse :not-jailed)
+          :else (try {:state (stake/unjail state validator) :ok? true}
+                     (catch clojure.lang.ExceptionInfo _ (refuse :cannot-unjail))))
+
         :delegate
         (cond
           (not (get-in state [:validators validator])) (refuse :no-such-validator)
           (not (and (integer? amount) (pos? amount))) (refuse :bad-amount)
           (< (balance-of sender) amount) (refuse :insufficient-balance)
           :else (try
-                  {:state (stake/delegate state sender validator amount)
-                   :ok? true :debit amount}
+                  (let [[st reward] (stake/delegate-settlement state sender validator amount)]
+                    {:state st :ok? true :debit amount :credit reward})
                   (catch Throwable _ (refuse :refused))))
 
         :undelegate
@@ -190,13 +211,13 @@
           :else
           (if-let [shares (tokens->shares state sender validator amount)]
             (try
-              (let [[st _tokens] (stake/undelegate state sender validator shares)]
+              (let [[st _tokens reward] (stake/undelegate-settlement state sender validator shares)]
                 ;; No credit here. Tokens are RELEASED when the unbonding
                 ;; entry matures, not when it is created -- that window is the
                 ;; whole reason retroactive slashing has anything left to
                 ;; slash, and crediting now would let a validator equivocate
                 ;; and its delegators walk before the evidence arrives.
-                {:state st :ok? true})
+                {:state st :ok? true :credit reward})
               (catch Throwable _ (refuse :refused)))
             (refuse :bad-amount)))))))
 
@@ -220,29 +241,16 @@
                   ;; of 10,000,000, giving a validator 12,000,000 of bonded
                   ;; stake that nobody held. Minting, from one stale read.
                   spendable (fn [ns] (- (balance-of ns) (get debits ns 0)))
-                  {:keys [ok? reason debit] :as r} (apply-one state spendable sender intent)
+                  {:keys [ok? reason debit credit] :as r} (apply-one state spendable sender intent)
                   ;; The balance a LATER intent in the same block sees must
                   ;; include what an earlier one spent, or two delegations of
                   ;; the whole balance both pass.
-                  debits' (cond-> debits debit (update sender (fnil + 0) debit))]
+                  debits' (cond-> debits
+                            debit (update sender (fnil + 0) debit)
+                            (and credit (pos? credit)) (update sender (fnil - 0) credit))]
               {:state (:state r)
                :debits debits'
                :results (conj results {:sender sender :op (:urd.stake.intent/op intent)
                                        :ok? ok? :reason reason})}))
           {:state state :debits {} :results []}
           pairs))
-
-(defn debit-tx-data
-  "Datoms moving `debits` out of the delegators' balances.
-
-  Bonded tokens leave the account entirely rather than being marked reserved.
-  Cosmos does the same -- delegated tokens live in the bonded pool, not the
-  delegator's account -- and the reason is that a reservation is a second
-  number that has to agree with the first forever, which is exactly the kind
-  of invariant that drifts."
-  [db debits]
-  (vec (for [[ns amount] (sort-by key debits)
-             :let [e (account/account db ns)]
-             :when e]
-         {account/key-attr ns
-          :urd.account/balance (- (:balance e 0) amount)})))

@@ -23,7 +23,7 @@
 
   ## Why halting is the right response, and refusing is not
 
-  These run AFTER a block has been applied. If share conservation is broken,
+  Block execution checks the candidate final state before committing its height. If share conservation is broken,
   the damage has already happened and refusing the current transaction undoes
   nothing -- the state is wrong and every subsequent block builds on it. A node
   that detects it must stop producing rather than continue, which is exactly

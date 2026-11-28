@@ -1,7 +1,7 @@
 (ns skuld.boundary
   "The whole transaction boundary, in one place.
 
-      signature -> nonce -> funds -> ONE d/with -> scope -> invariants -> charge
+      signature -> nonce -> funds -> price and scope -> invariants -> charge
 
   ## Policy and envelope are separate arguments, deliberately
 
@@ -27,15 +27,12 @@
   run Datalog someone else wrote. Doing the expensive half first is how a node
   is made to work hard for a message anyone can send.
 
-  ## One d/with, four answers
+  ## Transaction reports
 
-  The speculative transaction is run ONCE and gives us the price, the scope
-  check, the invariant dispatch, and the effects to apply.
-
-  Computing any of these from the SUBMITTED tx-data instead is the single
-  mistake this codebase has made three times -- in attribute scoping, in row
-  ownership through the `:db/isComponent` cascade, and in invariant dispatch.
-  Submitted forms do not name what a transaction touches.
+  Settlement prices and authorizes the stamped user operations. For an
+  accepted candidate, the boundary prepares a report over the complete
+  settlement, including the fee and nonce. Guard dispatch and evaluation
+  share that report. Storage accounting and commit happen in block/apply-block.
 
   ## A refused transaction still transacts
 
@@ -43,27 +40,33 @@
   refusal that wrote nothing would leave the nonce unspent, and a transaction
   that can be retried for free after being refused is a free retry loop."
   (:require [clojure.core.async :refer [<!!]]
+            [datahike.api :as d]
             [skuld.ledger.account :as account]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]
-            [skuld.invariant :as inv]))
+            [skuld.guard :as guard]
+            [skuld.invariant :as inv]
+            [skuld.transaction :as transaction]))
 
-(defn admit
-  "Decide, price, and produce the transaction to apply.
-
-  `policy` is node configuration: `{:chain c :schedule s}`.
-  `envelope` is wire data: `{:sender hex :public-key bytes :signature s
-                             :nonce n :tx-data [...]}`.
-
-  Returns `{:ok? bool :reason kw :fee n :apply [...] :violations [...]}`."
-  [conn {:keys [chain schedule] :or {schedule cost/default-schedule} :as _policy}
-   {:keys [sender public-key signature nonce tx-data] :as envelope}]
+(defn admit-prepared
+  "Admit an ordinary envelope against the current connection. On success,
+  ::report is the speculative settlement shared with block storage checks.
+  The block owns the optional single-threaded remaining-unit counter."
+  [conn {:keys [chain schedule] :or {schedule cost/default-schedule} :as policy}
+   {:keys [sender public-key] :as envelope} remaining]
   (let [db (deref conn)]
     (cond
       ;; The chain the sender signed for must be the chain we are. Compared
       ;; against node config, never against the envelope's own claim.
       (not= chain (:chain envelope))
       {:ok? false :reason :wrong-chain :fee 0 :apply []}
+
+      (and (contains? envelope :fuel)
+           (not (and (nat-int? (:fuel envelope)) (<= (:fuel envelope) guard/max-fuel))))
+      {:ok? false :reason :invalid-fuel :fee 0 :apply []}
+
+      (not (transaction/input-fits? (:tx-data envelope)))
+      {:ok? false :reason :input-limit :fee 0 :apply []}
 
       ;; The genesis is read from the ACCOUNT, not from the envelope: it is
       ;; ~320 bytes against a 32-byte key, it changes only on rotation, and
@@ -85,38 +88,42 @@
                               public-key sender))
       {:ok? false :reason :sender-key-mismatch :fee 0 :apply []}
 
-      ;; Charged nothing: a bad signature names no account we can debit, so a
-      ;; fee would be taken from whoever the forger claimed to be.
-      (not (<!! (authz/verified-author?
-                 {:chain chain :sender sender :public-key public-key
-                  :signature signature :nonce nonce :tx-data tx-data})))
-      {:ok? false :reason :bad-signature :fee 0 :apply []}
-
       :else
-      (let [settled (account/settle db {:sender sender :nonce nonce :tx-data tx-data}
-                                    {:schedule schedule})]
-        (if-not (:ok? settled)
-          settled
-          ;; `(:report priced)`, not `priced`. The price map has a `:tx-data`
-          ;; key only via its report, so passing the map yields an EMPTY
-          ;; attribute set and every invariant silently fails to fire.
-          (let [priced (cost/price schedule db (:apply settled))
-                vs (try
-                     (inv/violations conn (:report priced) (:apply settled) (:schema db))
-                     ;; A guard that throws is a guard that failed, not a
-                     ;; transaction that passed. An invariant query is
-                     ;; attacker-supplied, so a malformed one escaping here
-                     ;; would take the node down on a transaction consensus
-                     ;; has already ordered.
-                     (catch Throwable _ [{:attribute :invariant/threw}]))]
-            (if (seq vs)
-              (let [refused (account/settle db {:sender sender :nonce nonce :tx-data []}
-                                            {:schedule schedule})]
-                {:ok? false :reason :invariant-violated
-                 :violations (mapv :attribute vs)
-                 ;; The fee ACTUALLY debited, not the base fee. Reporting the
-                 ;; base while applying the priced refusal left any consumer
-                 ;; reconciling on `:fee` off by a per-transaction constant.
-                 :fee (:fee refused)
-                 :apply (:apply refused)})
-              settled)))))))
+      (let [{:keys [payload reason]} (<!! (authz/verify-payload envelope))]
+        (cond
+          reason {:ok? false :reason reason :fee 0 :apply []}
+          (and (contains? envelope :storage-terms)
+               (not (<!! (authz/valid-acceptances? envelope #(:genesis (account/account db %))))))
+          {:ok? false :reason :invalid-storage-acceptance :fee 0 :apply []}
+          :else (let [settled (account/settle db payload (assoc policy :preparation-remaining remaining))]
+            (if-not (:ok? settled)
+              settled
+              (let [forms (:apply settled)
+                    [report violations reason]
+                    (try
+                      (let [report (if remaining
+                                     (cost/prepare db forms Long/MAX_VALUE remaining)
+                                     (d/with db forms))]
+                        [report (inv/violations report forms) nil])
+                      (catch Throwable e
+                        (if (= :block-preparation-limit (:error (ex-data e)))
+                          [nil nil :block-preparation-limit]
+                          [nil [{:attribute :invariant/threw}] nil])))]
+                (cond
+                  reason {:ok? false :reason reason :fee 0 :apply []}
+                  (seq violations)
+                  (assoc (account/refusal-settlement db envelope schedule settled)
+                         :ok? false :reason :invariant-violated
+                         :violations (mapv :attribute violations))
+                  :else (assoc settled ::report report))))))))))
+
+(defn admit
+  "Decide, price, and produce the transaction to apply.
+
+  `policy` is node configuration: `{:chain c :schedule s}`.
+  `envelope` is wire data: `{:sender hex :public-key bytes :signature s
+                             :nonce n :tx-data [...]}`.
+
+  Returns `{:ok? bool :reason kw :fee n :apply [...] :violations [...]}`."
+  [conn policy envelope]
+  (dissoc (admit-prepared conn policy envelope nil) ::report))

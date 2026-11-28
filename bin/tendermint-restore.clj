@@ -42,7 +42,8 @@
                                (merge (ledger/handlers l) (attest/attestations identity)
                                       {:peer-id p :node (tm/make) :validators ids :auth identity
                                        :network (transport/create-simulation-network p router)
-                                       :store w :tick-ms 15 :wal-retention 2 :decision-retention 3
+                                       ;; Exercise file-backed recovery at the runtime's normal clock rate.
+                                       :store w :wal-retention 2 :decision-retention 3
                                        :valid-fn tm/valid-content-id?
                                        :on-propose (fn [{:keys [height]}]
                                                      (when (< height limit)
@@ -55,7 +56,12 @@
         (loop []
           (doseq [[_ [_ _ r]] @running] (when-let [e (rt/last-error r)] (throw e)))
           (when-not (every? (fn [[_ [l _ _]]] (= limit (count (ledger/marks l)))) @running)
-            (ensure! (< (System/nanoTime) deadline) "Cluster failed to reach the target cursor")
+            (when (>= (System/nanoTime) deadline)
+              (throw (ex-info "Cluster failed to reach the target cursor"
+                              {:phase mode :target limit
+                               :peers (into {} (for [[peer [l _ r]] @running]
+                                                 [peer (assoc (select-keys (rt/get-state r) [:height :round :step])
+                                                              :cursor (count (ledger/marks l)))]))})))
             (Thread/sleep 50)
             (recur))))
       (let [histories (mapv (fn [[_ [l _ _]]]

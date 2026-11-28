@@ -84,6 +84,7 @@
             [urd.crypto :as crypto]
             [skuld.ledger.account :as account]
             [skuld.guard :as guard]
+            [skuld.transaction :as transaction]
             [skuld.ledger.authz :as authz]
             [skuld.ledger.cost :as cost]
             [datahike.api :as d]
@@ -393,24 +394,62 @@
   (or (= (namespace a) sender)
       (contains? (set system-writers) sender)))
 
-(defn- install-value-guard [db registration balance base charge]
+(defn- change-attachment [db {:keys [guards attach detach] :as reg} balance base charge]
+  (let [digest (or attach detach)
+        valid? (and (= #{:guards (if attach :attach :detach)} (set (keys reg)))
+                    (string? digest) (re-matches #"[0-9a-f]{128}" digest))
+        revision (when valid? (d/entity db [:invariant/guard-digest digest]))
+        current (guard/active-revisions db guards)
+        row (d/entity db [:invariant/guarded-attribute guards])
+        pinned? (some #(= digest (:invariant/guard-digest %)) (:invariant/pinned-revisions row))
+        cost (:base fees)
+        reason (cond
+                 (or (not valid?) (nil? (:invariant/change-query revision))
+                     (and attach (not (contains? (:schema db) guards)))) :invalid-registration
+                 (and attach (not (some #{guards} (first (edn/read-string (:invariant/change-query revision)))))) :undeclared-trigger
+                 (and attach (some #(= digest (:invariant/guard-digest %)) current)) :already-attached
+                 (and attach (>= (count current) guard/max-attachments)) :attachment-limit
+                 (and detach (not pinned?)) :missing-attachment
+                 (> cost balance) :insufficient-funds)]
+    (if reason
+      {:ok? false :reason reason :fee base :apply (charge base)}
+      {:ok? true :fee cost :guard-digest digest
+       :apply (conj (charge cost)
+                    (if attach
+                      {:invariant/guarded-attribute guards :invariant/pinned-revisions [(:db/id revision)]}
+                      [:db/retract (:db/id row) :invariant/pinned-revisions (:db/id revision)]))})))
+
+(defn- install-attribute-guard [db registration balance base charge]
   (let [attr (:guards registration)
-        binding (guard/compile-registration registration)
+        name (:contract registration)
+        program (dissoc registration :replaces :immutable?)
+        binding (or (guard/compile-registration program)
+                    (guard/compile-change-registration db program))
+        replaces (:replaces registration)
         cost (:base fees)
         refusal (fn [reason] {:ok? false :reason reason :fee base :apply (charge base)})]
     (cond
       (or (nil? binding)
-          (not (contains? (:schema db) :invariant/v1-attribute))
-          (not= :db.type/long (get-in (:schema db) [attr :db/valueType])))
+          (and (contains? registration :immutable?) (not (boolean? (:immutable? registration))))
+          (and (contains? registration :replaces) (not (string? replaces)))
+          (not (contains? (:schema db) :invariant/guarded-attribute))
+          (if (:invariant/change-query binding)
+            (not (contains? (:schema db) :invariant/change-query))
+            (not= :db.type/long (get-in (:schema db) [attr :db/valueType]))))
       (refusal :invalid-registration)
 
-      (:invariant/v1-operator (guard/binding-for db attr))
-      (refusal :already-guarded)
-
-      (> cost balance)
-      (refusal :insufficient-funds)
-
-      :else {:ok? true :fee cost :apply (conj (charge cost) binding)})))
+      :else
+      (let [current (if name (:invariant/current-guard (d/entity db [:invariant/contract-name name]))
+                        (guard/binding-for db attr))]
+        (cond
+          (and attr (nil? current) (>= (count (guard/active-revisions db attr)) guard/max-attachments)) (refusal :attachment-limit)
+          (and current (nil? replaces)) (refusal :already-guarded)
+          (not= replaces (:invariant/guard-digest current)) (refusal :stale-guard)
+          (:invariant/immutable? current) (refusal :immutable-guard)
+          (> cost balance) (refusal :insufficient-funds)
+          :else (let [{:keys [guard-digest tx-data]} (guard/revision registration binding)]
+                  {:ok? true :fee cost :guard-digest guard-digest
+                   :apply (into (charge cost) tx-data)}))))))
 
 (defn- admit-registration*
   "Decide, price and produce the transaction installing a guard.
@@ -421,6 +460,7 @@
   [live? db {:keys [chain schedule system-writers] :or {schedule cost/default-schedule}}
    {:keys [sender public-key signature nonce registration] :as envelope}]
   (let [base (:base schedule)
+        target (if live? (or (:guards registration) (:contract registration)) (:guards registration))
         digest (if live? guard/registration-digest registration-digest)]
     (cond
       (not= chain (:chain envelope))
@@ -453,12 +493,18 @@
                            :urd.account/nonce (inc (:nonce acct))}
                           {:db/id "datahike.tx" account/fee-attr amt}])]
             (cond
-              (not (and (qualified-keyword? (:guards registration))
-                        (may-guard? sender (:guards registration) (when-not live? system-writers))))
+              (not (and (qualified-keyword? target)
+                        (may-guard? sender target (when-not live? system-writers))))
               {:ok? false :reason :may-not-guard-that-attribute :fee base :apply (charge base)}
 
+              (and live? (not (transaction/bounded-input? registration 256 16 8192)))
+              {:ok? false :reason :invalid-registration :fee base :apply (charge base)}
+
+              (and live? (or (contains? registration :attach) (contains? registration :detach)))
+              (change-attachment db registration balance base charge)
+
               live?
-              (install-value-guard db registration balance base charge)
+              (install-attribute-guard db registration balance base charge)
 
               :else
               (if-let [bad (validate registration)]
@@ -477,6 +523,6 @@
   (admit-registration* false db policy envelope))
 
 (defn admit-block-registration
-  "Signed installation of a restricted v1 value guard."
+  "Signed installation or owner-authorized replacement of an attribute guard."
   [db policy envelope]
   (admit-registration* true db policy envelope))

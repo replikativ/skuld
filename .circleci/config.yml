@@ -19,6 +19,12 @@ jobs:
           name: Restore a Tendermint ledger across processes
           command: bin/check-tendermint-restore
 
+      - run:
+          name: Check metered contract admission and signed replay
+          command: |
+            clojure -Sdeps '{:paths ["src" "dev" "test-stock"]}' -M:test -d test-stock -n skuld.inventory-test
+            bin/check-stock-fuel
+
 workflows:
   release:
     jobs:

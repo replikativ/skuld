@@ -16,7 +16,7 @@ should hold.*
 
 ## What it is
 
-A transaction is ordinary datahike transaction data, signed:
+A sender signs a vector of Datahike entity maps and write operations.
 
 ```clojure
 {:chain :urd-net
@@ -27,16 +27,18 @@ A transaction is ordinary datahike transaction data, signed:
  :signature  "<base64url Ed25519>"}
 ```
 
-and the whole boundary is one pipeline:
+Validators apply an ordinary signed write in this order.
 
 ```
-chain -> known sender -> key authorised by genesis -> signature
-      -> nonce -> funds -> ONE speculative transaction
-      -> write scope -> invariants -> charge
+bounded envelope → chain and input checks → authorised signing key → signature
+  → nonce and funds → permitted operations → bounded transaction preparation
+  → ownership and price → change guards → settlement and storage → commit
 ```
 
-Each step is cheaper than the one after it and each can refuse alone, which is
-how a node is stopped from working hard for a message anyone can send.
+A single entity retraction can remove an entire component tree. Datahike
+accounts for rows visited during preparation, and Skuld checks ownership and
+guards against the resulting changes. The transaction specification lists
+the supported forms, limits, fees and refusal reasons. [Ordinary signed writes](doc/transactions.md#ordinary-signed-writes)
 
 ### Identity is a genesis hash, not a public key
 
@@ -76,8 +78,7 @@ turns it will not answer.
 
 `skuld.conservation` states five properties over the stake projection and
 **halts the node** when one is false, the way Cosmos's crisis module does.
-They run after the block, so a violation is damage already done and refusing
-the current transaction would undo nothing.
+They run against the candidate final state before the ledger publishes the completed height. Recovery preserves the already settled envelope prefix.
 
 Each corresponds to a bug this codebase actually shipped and fixed.
 
@@ -101,25 +102,43 @@ Each corresponds to a bug this codebase actually shipped and fixed.
 
 ## Setting up
 
-Add Skuld to your `deps.edn` dependencies.
+The beta language and signing SDK are on this draft branch. From a separate
+Clojure project, add a checkout of this branch to `deps.edn`:
 
 ```clojure
-org.replikativ/skuld {:mvn/version "0.1.14"}
+{:deps {org.replikativ/skuld {:local/root "../skuld"}}}
 ```
 
-The ledger uses Urd for consensus, Netz for identity and Datahike for storage.
-All three resolve from Clojars. The optional gas prototype uses a separate
-Datahike checkout as described in `deps.edn`.
+Skuld uses the metered contract API from Datahike 0.8.1961 and the transition API from Kontor 0.1.42.
+
+```clojure
+(require '[skuld.client :as client])
+(def identity-record (client/new-identity))
+(def signer (client/signer identity-record))
+;; After genesis funds this identity and installs the business attributes:
+(def nonce (:next-nonce (client/account-state db (:ns signer))))
+(def deployment (client/sign-guard signer chain nonce registration))
+;; Submit deployment to the validator transport. Use :guard-digest from the
+;; confirmed result as :replaces when signing a later guard revision.
+```
+
+Run `clojure -M -m tickets` from [the ticketing example](examples/tickets) to fund two accounts, install and replace a guard, verify acceptance and refusal, and transfer a shared row with the recipient’s countersignature.
+
+The signer contains the operational key. Keep the identity's rotation key and
+revocation secret offline. The local devnet below demonstrates transport and
+certificate verification.
 
 ## Try a signed contract locally
 
 Run `bin/check-guard-devnet` from this checkout. A client JVM creates a signing
 identity, funds its account at local genesis, and submits a signed deployment,
-two writes and a replay. Four Tendermint validators execute the batch on
+two assertions, a retraction and a replay. Four Tendermint validators execute the batch on
 independent databases. The client verifies the quorum certificate for every
 height from genesis and replays the history to check the receipts and balance.
 The drill uses a private temporary directory for client submission and
 localhost WebSockets between validators. [Contract syntax and semantics](doc/invariants.md)
+
+The [metered inventory experiment](doc/inventory-fuel.md) shows how to publish a signed Datalog invariant, limit its fuel, and replay the ledger using the pinned Datahike dependency.
 
 ## Running the tests
 
@@ -141,6 +160,19 @@ The suite exercises two integration scenarios:
 Both are tagged `^:integration` because they bind ports and assert progress
 against a wall clock, but `clj -M:test` does **not** exclude them. A consensus
 ledger whose socket path is optional in CI is one whose socket path rots.
+
+## Consensus support
+
+| Urd algorithm | What Skuld exercises |
+| --- | --- |
+| Tendermint | Certified contract deployment and replay, four-validator transport, stake-driven committee changes, recovery drills |
+| Round-robin | Stake updates and jailing in simulation |
+| Raft | Decided log entries driving the Datahike ledger |
+| Nakamoto | Real fork selection and reorganization of a Datahike ledger |
+
+Tendermint is the proposed public-network profile. Switching the underlying
+algorithm changes what a client can accept as final and how membership and
+operator incentives work. Skuld has no live consensus-switch operation.
 
 ## Tendermint integration
 
@@ -195,17 +227,12 @@ normal path; the database still opens its historical commit objects.
 
 Not "untested" — *not built yet*, and the chain would behave wrongly if used:
 
-- **Unbonded principal is never returned.** `complete-unbonding` has no caller,
-  so a delegator's stake leaves their balance and does not come back.
-- **Collected fees are never paid out.** They are debited and accumulate.
-- **Storage rent is not enforced across transactions** — only per transaction,
-  so splitting writes evades the bound.
-- A refused `[:db/retractEntity …]` costs ~200 ms for a flat fee and is
-  repeatable, which is a denial-of-service lever.
-- On-chain guard deployment currently supports integer value predicates. The four-source
+- The block pays matured unbonding principal and allocates fees. Validator commission and delegator rewards are withdrawable. Operators can reconcile a finalized snapshot against the opening supply with `skuld.block/reconcile-supply`.
+- Public-network genesis allocations, validator incentives, governance and collateral rate changes need an agreed policy. [Economics](doc/economics.md)
+- On-chain guard deployment supports metered queries over resolved assertions and retractions, as well as integer value predicates. A guard may read declared attributes of other accounts. Only the attribute owner can attach a revision to that attribute. An attribute can have four guards. Within an envelope each distinct triggered revision executes once and sees resolved changes on its readable attributes. Named contract revisions can be published independently, replaced by digest or frozen. The four-source
   guard and rule-program registration API is limited to trusted local installation.
-- Equivocation and unjailing are likewise unreachable from a block:
-  `stake/handle-equivocation` and `stake/unjail` have no callers, so slashing
+- Authenticated equivocation evidence still needs a block entry point:
+  `stake/handle-equivocation` has no live block caller, so slashing
   for a double-sign is state-level machinery with nothing driving it.
 
 There is more, with measurements, in the internal backlog.

@@ -55,10 +55,13 @@
   could be retried for free after being refused for cost is a free retry loop,
   which is the thing a budget exists to prevent.
 
-  Note the asymmetry that makes this sound: pricing a transaction is cheap
-  (`d/with` on an immutable value, discarded), while applying it is not. An
-  attacker pays the base fee to make us do the cheap half."
-  (:require [datahike.api :as d]))
+  Pricing also enforces the protocol limit on logical transaction expansion."
+  (:require [skuld.transaction :as transaction]
+            [datahike.experimental.transaction :as tx]))
+
+(def preparation-limit
+  "Maximum logical expansion units in one speculative pricing pass."
+  65536)
 
 (def default-schedule
   "What each unit of work costs.
@@ -98,25 +101,24 @@
    :datom-retracted  100
    :byte               1})
 
-(defn- value-bytes
-  "A cheap, deterministic size for a datom's value.
-
-  Deterministic is the requirement, not accurate: two validators must agree,
-  and `pr-str` on the value is identical everywhere for the value types
-  datahike stores. It is charged per byte, so the constant factor is the
-  schedule's business."
-  [v]
-  (cond
-    (string? v) (count v)
-    (nil? v)    0
-    :else       (count (pr-str v))))
-
 (defn datom-cost
   "What one produced datom costs, under `schedule`."
   [schedule datom]
   (let [added? (nth datom 4)]
     (+ (if added? (:datom-added schedule) (:datom-retracted schedule))
-       (* (:byte schedule) (value-bytes (nth datom 2))))))
+       (* (:byte schedule) (transaction/value-bytes (nth datom 2))))))
+
+(defn prepare
+  "Prepare against a single block executor's remaining units. Every attempted
+  pass consumes its actual units, including work preceding an exception."
+  [db forms per-pass remaining]
+  (let [limit (if remaining (min per-pass @remaining) per-pass)]
+    (try
+      (tx/prepare db forms limit (when remaining #(vswap! remaining - %)))
+      (catch clojure.lang.ExceptionInfo e
+        (if (and remaining (< limit per-pass) (= :transact/expansion-limit (:error (ex-data e))))
+          (throw (ex-info "Block preparation allowance exhausted" {:error :block-preparation-limit} e))
+          (throw e))))))
 
 (defn price
   "What applying `tx-data` to the database value `db` would cost.
@@ -132,9 +134,10 @@
   validator runs the same transaction against the same database and gets the
   same exception."
   ([db tx-data] (price default-schedule db tx-data))
-  ([schedule db tx-data]
+  ([schedule db tx-data] (price schedule db tx-data nil))
+  ([schedule db tx-data remaining]
    (try
-     (let [report (d/with db tx-data)
+     (let [report (prepare db tx-data preparation-limit remaining)
            datoms (:tx-data report)]
        {:cost   (reduce + (:base schedule) (map #(datom-cost schedule %) datoms))
         :datoms (count datoms)
@@ -151,6 +154,9 @@
         ;; a message anyone can send. The type from `ex-data` is derived from
         ;; the transaction alone and is the same everywhere.
         :error (or (:error (ex-data e)) :transact/failed)}))))
+
+(defn refusal-reason [priced]
+  (if (= :transact/expansion-limit (:error priced)) :preparation-limit :malformed))
 
 (defn afford?
   "Does `priced` fit in what is left of the budget?

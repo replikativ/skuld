@@ -45,7 +45,9 @@
   (:require [clojure.edn :as edn]
             [datahike.api :as d]
             [skuld.ledger.cost :as cost]
-            [skuld.ledger.ownership :as own]))
+            [skuld.guard :as guard]
+            [skuld.ledger.ownership :as own]
+            [skuld.transaction :as transaction]))
 
 (def key-attr
   "A key's hex. `:db.unique/identity`, so the account entity is the key
@@ -72,6 +74,8 @@
     :db/unique :db.unique/identity}
    {:db/ident :urd.account/balance
     :db/valueType :db.type/long
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :urd.account/storage-bytes :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}
    {:db/ident :urd.account/nonce
     :db/valueType :db.type/long
@@ -132,7 +136,7 @@
        :urd.account/balance (+ cur amount)
        :urd.account/genesis (pr-str genesis)}])))
 
-(defn- charge-tx-data
+(defn charge-tx-data
   "Debit `from`, advance `from`'s nonce, and record the fee on the transaction.
 
   Computed from the database value rather than expressed as an increment,
@@ -185,7 +189,8 @@
   refuses `:urd/fee` anywhere but a transaction entity. This is the second
   one, and it is the cheaper of the two to be sure of."
   [db since-tx]
-  (let [rows (->> (d/datoms db :aevt fee-attr)
+  (let [rows (->> (d/seek-datoms db :aevt fee-attr (inc since-tx))
+                  (take-while #(= fee-attr (nth % 1)))
                   (filter (fn [dt] (and (= (nth dt 0) (nth dt 3))
                                         (> (nth dt 0) since-tx)))))]
     {:total (reduce +' 0 (map #(nth % 2) rows))
@@ -235,7 +240,7 @@
   protocol overhead, covered by the base fee. The consequence is that the
   applied transaction contains a few more datoms than were paid for, which is
   a constant per transaction and not a lever anyone can pull."
-  [db {:keys [sender nonce tx-data]} {:keys [schedule]}]
+  [db {:keys [sender nonce tx-data fuel] :or {fuel 0}} {:keys [schedule preparation-remaining]}]
   ;; `(or schedule ...)`, NOT a `:or` default in the destructuring. `:or` fires
   ;; only when the key is ABSENT, and every caller in this system passes it
   ;; explicitly: `skuld.block` threads `{:schedule (:schedule policy)}`, which
@@ -259,6 +264,11 @@
       (< balance base)
       {:ok? false :reason :cannot-pay-base-fee :fee 0 :apply []}
 
+      (not (transaction/ordinary-forms? tx-data))
+      {:ok? false :reason :unsupported-transaction :fee base
+       :apply (charge-tx-data db {:from-eid eid :from-balance balance
+                                  :from-nonce (:nonce acct) :fee base})}
+
       :else
       (let [stamped (own/stamp db eid tx-data)
             ;; The sender rides on the transaction entity, so invariants can
@@ -267,13 +277,16 @@
             ;; transaction-metadata map is not a row anyone owns.
             with-meta* (conj (vec stamped)
                              {:db/id "datahike.tx" :urd/sender sender})
-            priced (cost/price schedule db with-meta*)
+            priced (cost/price schedule db with-meta* preparation-remaining)
             charge #(charge-tx-data db {:from-eid eid :from-balance balance
                                         :from-nonce (:nonce acct) :fee %})]
         (cond
+          (= :block-preparation-limit (:error priced))
+          {:ok? false :reason :block-preparation-limit :fee 0 :apply []}
+
           (:error priced)
-          {:ok? false :reason :malformed :fee base :apply (charge base)
-           :error (:error priced)}
+          {:ok? false :reason (cost/refusal-reason priced)
+           :fee base :apply (charge base) :error (:error priced)}
 
           :else
           (let [vs (own/violations {:owner eid :sender-ns sender} (:report priced))]
@@ -282,11 +295,28 @@
               {:ok? false :reason :out-of-scope :fee base :apply (charge base)
                :violations (mapv #(select-keys % [:attr :reason]) vs)}
 
-              (> (:cost priced) balance)
+              (> (+' (:cost priced) fuel) balance)
               {:ok? false :reason :insufficient-funds :fee base
-               :apply (charge base) :needed (:cost priced) :balance balance}
+               :apply (charge base) :needed (+' (:cost priced) fuel) :balance balance}
 
               :else
-              (let [fee (:cost priced)]
-                {:ok? true :fee fee :datoms (:datoms priced)
-                 :apply (into (vec with-meta*) (charge fee))}))))))))
+              (let [receipt (guard/evaluate-changes (:report priced) fuel)
+                    used (:fuel receipt 0)
+                    reason (:reason receipt)
+                    fee (+ (if reason base (:cost priced)) used)]
+                (if reason
+                  (assoc receipt :ok? false :fee fee :apply (charge fee))
+                  (assoc receipt :ok? true :fee fee :datoms (:datoms priced)
+                         :apply (into (vec with-meta*) (charge fee))))))))))))
+
+(defn refusal-settlement
+  "Preserve already-consumed guard fuel when a later admission stage refuses."
+  [db {:keys [sender nonce]} schedule admission]
+  (let [r (settle db {:sender sender :nonce nonce :tx-data []} {:schedule schedule})]
+    (if (contains? admission :fuel)
+      (let [{:keys [eid balance]} (account db sender)
+            fee (+ (:fee r) (:fuel admission))]
+        (merge r (select-keys admission [:fuel :discovery-fuel :guards])
+               {:fee fee :apply (charge-tx-data db {:from-eid eid :from-balance balance
+                                                    :from-nonce (dec nonce) :fee fee})}))
+      r)))
