@@ -1,2 +1,3 @@
 {:paths ["."]
- :deps {org.replikativ/skuld {:local/root "../.."}}}
+ :deps {org.replikativ/skuld {:mvn/version "0.1.19"}}
+ :aliases {:dev {:override-deps {org.replikativ/skuld {:local/root "../.."}}}}}
