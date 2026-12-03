@@ -57,9 +57,8 @@
   keying delegations by it therefore costs nothing and gives every delegation
   an owner the protocol can already authenticate. `skuld.ledger.stake` keeps
   delegator ids opaque, so it needs no change to accept them."
-  (:require [clojure.core.async :refer [<!!]]
-            [netz.identity :as identity]
-            [org.replikativ.geheimnis.sign :as sign]
+  (:require [netz.identity :as identity]
+            [skuld.validator-keys :as keys]
             [skuld.ledger.authz :as authz]
             [skuld.wire :as wire]
             [urd.crypto :as crypto]
@@ -154,15 +153,20 @@
         (min held (max (bigint 1) want))))))
 
 (defn consensus-key-bytes [chain owner key]
-  (uw/signing-bytes {:kind :skuld/validator-key :chain chain :owner owner :public-key key}))
+  (uw/signing-bytes {:kind :skuld/validator-key-v2 :chain chain :owner owner :public-key key}))
+
+(defn- base64url-length [bytes]
+  (quot (+ (* 4 bytes) 2) 3))
 
 (defn- proven-key? [chain sender key proof]
   (try
-    (and chain (string? key) (= 43 (count key)) (string? proof) (= 86 (count proof))
-         (let [public (crypto/base64->bytes key)]
-           (and (= 32 (alength public)) (= key (crypto/bytes->base64 public))
-                (true? (<!! (sign/verify public (consensus-key-bytes chain sender key)
-                                         (crypto/base64->bytes proof)))))))
+    (and chain (string? key) (= (base64url-length keys/public-size) (count key))
+         (string? proof) (= (base64url-length keys/proof-size) (count proof))
+         (let [public (crypto/base64->bytes key)
+               signature (crypto/base64->bytes proof)]
+           (and (= key (crypto/bytes->base64 public))
+                (= proof (crypto/bytes->base64 signature))
+                (keys/verify-proof public (consensus-key-bytes chain sender key) signature))))
     (catch Exception _ false)))
 
 (defn- decode-genesis [encoded]

@@ -36,7 +36,7 @@
   (:require [clojure.core.async :refer [<!! timeout]]
             [superv.async :refer [S <?? go-try- <?-]]
             [datahike.api :as d]
-            [urd.consensus.auth :as auth]
+            [skuld.validator-keys :as keys]
             [urd.consensus.attest :as attest]
             [urd.consensus.store :as store]
             [urd.consensus.algorithms.tendermint :as tm]
@@ -52,20 +52,12 @@
    :schema-flexibility :read
    :max-string-length 0})
 
-(defn- identities
-  "One Ed25519 keypair per validator, and everyone's public key.
-
-  Real keys, not `:auth :none`. Tendermint checks `verified-by`, and
-  unauthenticated mode yields an empty one by design -- so with `:none` this
-  cluster would refuse every message and sit at height 0 forever, which is the
-  intended, visible consequence of opting out."
-  [ids]
-  (let [kps  (into {} (map (fn [id] [id (<!! (auth/generate-keypair))])) ids)
-        pubs (into {} (map (fn [[id kp]] [id (:public kp)])) kps)]
-    (into {} (map (fn [[id kp]]
-                    [id {:chain :urd-cluster :peer-id id
-                         :private-key (:private kp) :public-keys pubs}]))
-          kps)))
+(defn- identities [ids]
+  (let [pairs (zipmap ids (repeatedly (count ids) keys/generate-keypair))
+        pubs (update-vals pairs :public)]
+    (into {} (map (fn [[id pair]]
+                    [id (keys/credentials :urd-cluster id (:private pair) (constantly pubs))]))
+          pairs)))
 
 (defn- metering-handlers
   "The ledger's three handlers, with every committed transaction priced.
@@ -117,7 +109,7 @@
         config-for
         (fn [id server?]
           (merge {:peer-id id
-                  :auth (get auths id)
+                  :auth (get-in auths [id :envelope])
                   ;; DURABLE consensus state, on disk beside the database.
                   ;; Without it the runtime keeps its records in memory, so a
                   ;; restarted node comes back at height 0 with a full database
@@ -136,7 +128,7 @@
                                 (let [i (swap! counter inc)
                                       payload {:tx-data [{:name (str "tx-" i) :seq i}]}]
                                   (assoc payload :id (tm/content-id payload))))}
-                 (attest/attestations (get auths id))
+                 (attest/attestations (get-in auths [id :vote]))
                  (metering-handlers (get ledgers id) costs)
                  ;; Only when asked. An explicit nil is NOT the same as absent
                  ;; here: `arm-gossip` skips on nil, so passing the key

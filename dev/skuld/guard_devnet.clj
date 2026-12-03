@@ -1,7 +1,8 @@
 (ns skuld.guard-devnet
   "Local four-validator integration exercise. Client and validators use
   separate JVMs. A private directory carries the genesis, request and receipt."
-  (:require [clojure.core.async :refer [<!!]]
+  (:require [clojure.string :as str]
+            [clojure.core.async :refer [<!!]]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [datahike.api :as d]
@@ -14,7 +15,7 @@
             [superv.async :refer [S <??]]
             [urd.consensus.algorithms.tendermint :as tm]
             [urd.consensus.attest :as attest]
-            [urd.consensus.auth :as auth]
+            [skuld.validator-keys :as keys]
             [urd.consensus.validator :as validator]
             [urd.crypto :as crypto]
             [urd.wire :as cbor])
@@ -192,20 +193,28 @@
 (defn run-validators! [dir {:keys [open-ledger demo-batch? apply-value! state batch-limit]}]
   (let [{:keys [genesis chain]} (receive! dir "genesis")
         ids (vec (repeatedly 4 random-uuid))
-        pairs (zipmap ids (repeatedly 4 #(<!! (auth/generate-keypair))))
+        pairs (zipmap ids (repeatedly 4 keys/generate-keypair))
         pubs (update-vals pairs :public)
         pending (atom nil)
-        port (with-open [s (ServerSocket. 0)] (.getLocalPort s))
+        public-url (System/getenv "SKULD_DEVNET_WSS_URL")
+        fixed-port (System/getenv "SKULD_DEVNET_PORT")
+        _ (when public-url
+            (ensure! (and (str/starts-with? public-url "wss://") fixed-port)
+                     "WSS mode requires a wss:// URL and SKULD_DEVNET_PORT"))
+        port (if fixed-port (parse-long fixed-port)
+                 (with-open [s (ServerSocket. 0)] (.getLocalPort s)))
+        _ (ensure! (and port (<= 1 port 65535)) "Invalid SKULD_DEVNET_PORT")
+        connect-url (or public-url (str "ws://localhost:" port))
         dbs (zipmap ids (repeatedly 4 #(open-ledger genesis)))
         outcomes (atom {})
         nodes (atom {})]
     (try
       (doseq [peer ids]
         (let [first? (= peer (first ids))
-              creds {:peer-id peer :chain chain :private-key (:private (pairs peer)) :public-keys pubs}
-              config (merge (attest/attestations creds)
-                            (if first? {:port port} {:connect-to (str "ws://localhost:" port)})
-                            {:peer-id peer :auth creds :network-type :kabel :node (tm/make)
+              {:keys [vote envelope]} (keys/credentials chain peer (:private (pairs peer)) (constantly pubs))
+              config (merge (attest/attestations vote)
+                            (if first? {:port port :bind-address "127.0.0.1"} {:connect-to connect-url})
+                            {:peer-id peer :auth envelope :network-type :kabel :node (tm/make)
                              :validators ids :validator-set (zipmap ids (repeat nil))
                              :valid-fn (fn [v] (and (= #{:height :request :batch :id} (set (keys v)))
                                                     (demo-batch? genesis chain (:batch v))
@@ -229,7 +238,7 @@
                                                                               :ledger (state (dbs peer) genesis)})))))})]
           (swap! nodes assoc peer (<?? S (validator/start-validator! config)))
           (Thread/sleep 350)))
-      (publish! dir "committee" (update-vals pubs crypto/bytes->base64))
+      (publish! dir "committee" (update-vals pubs (comp crypto/bytes->base64 :vote keys/public-keys)))
       (loop [n 1]
         (let [file (io/file dir (str "request-" n))
               action (await! #(cond (.isFile (io/file dir "stop")) :stop (.isFile file) :submit))]

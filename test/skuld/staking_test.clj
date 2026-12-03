@@ -17,7 +17,7 @@
             [skuld.block :as block]
             [skuld.ident :as ident]
             [skuld.client :as client]
-            [urd.consensus.attest :as attest]
+            [skuld.validator-keys :as keys]
             [skuld.staking :as staking]))
 
 (def ^:private chain :staking-test)
@@ -357,7 +357,7 @@
       (is (zero? (:difference (block/reconcile-supply @c 20000000)))))))
 
 (deftest open-account-funding-and-key-registration
-  (let [alice (kp) bob (kp) voter (<!! (attest/generate-keypair))
+  (let [alice (kp) bob (kp) voter (keys/generate-keypair)
         conn (conn! [alice]) strict (assoc policy :require-consensus-key? true)
         fund (fn [n amount] (client/fund-account alice chain n (:genesis bob) amount))
         registration (client/register-validator bob chain 1 voter 0 1)

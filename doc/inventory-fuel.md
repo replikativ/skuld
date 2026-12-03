@@ -193,7 +193,7 @@ Each file store is seeded at genesis, closed and reopened before replay. The
 runner checks that both EAVT and AVET use the requested branching factor
 (512 or 16). These fixtures use unbuffered persistent sets on the JVM.
 
-Every replay checks Ed25519 quorum
+Every replay checks hybrid quorum
 certificates from genesis against the local committee, re-executes the exact
 signed commands, and compares all receipts, account reads, stock and journals.
 Every comparison uses the same activated digest and per-stage fuel counts.

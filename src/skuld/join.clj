@@ -2,6 +2,7 @@
   "Stake-derived Tendermint identities and verified bootstrap from a chain's trusted genesis."
   (:require [clojure.core.async :refer [<!!]]
             [skuld.consensus :as consensus]
+            [skuld.validator-keys :as keys]
             [skuld.block :as block]
             [urd.crypto :as crypto]
             [skuld.wire :as wire]
@@ -11,12 +12,17 @@
             [urd.consensus.reconfig :as reconfig]
             [urd.consensus.store :as store]))
 
+(def max-proposal-bytes
+  "Decoded transaction budget for proposals on Kabel. Base64 expands 3 MiB
+   to 4 MiB, leaving frame space for the default committee's composite votes."
+  (* 3 1024 1024))
+
 (defn proposal-frames
   "Decode the canonical base64url envelope vector used in permissionless proposals."
   [{:keys [txs]}]
   (when-not (and (vector? txs) (<= (count txs) block/max-envelopes))
     (throw (ex-info "Invalid transaction vector" {})))
-  (loop [items (seq txs) frames [] remaining block/max-block-bytes]
+  (loop [items (seq txs) frames [] remaining max-proposal-bytes]
     (if (seq items)
       (let [item (first items)
             limit (min remaining wire/max-envelope-bytes)]
@@ -39,21 +45,15 @@
                  (seq genesis-powers) (seq (:consensus-keys @driver))
                  (or (pos? (:height @driver)) (= genesis-powers (:announced-powers @driver))))
     (throw (ex-info "Permissionless validators require keyed stake and a trusted genesis" {})))
-  (let [keys-view (reify
-                    clojure.lang.ILookup
-                    (valAt [_ k] (get (:consensus-keys @driver) k))
-                    (valAt [_ k fallback] (get (:consensus-keys @driver) k fallback))
-                    clojure.lang.Seqable
-                    (seq [_] (seq (:consensus-keys @driver))))
-        credentials {:chain (get-in @driver [:policy :chain]) :peer-id peer
-                     :private-key private-key :public-keys keys-view}
+  (let [{:keys [vote envelope]} (keys/credentials (get-in @driver [:policy :chain]) peer private-key
+                                                  #(:consensus-keys @driver))
         valid? (fn [v]
                  (try
                    (proposal-frames v)
                    (valid-payload? v)
                    (catch Exception _ false)))
         checks (consensus/tendermint-options #(deref driver) valid?)]
-    (merge (attest/attestations credentials)
+    (merge (attest/attestations vote)
            checks
            {:valid-fn (every-pred valid? tm/valid-content-id?)
             :valid-at-height? (fn [h proposal]
@@ -61,7 +61,7 @@
                                      (seq (:announced-powers @driver))
                                      (<= (reduce +' 0 (vals (:announced-powers @driver))) reconfig/max-total-power)
                                      ((:valid-at-height? checks) h proposal)))}
-           {:node (tm/make) :auth credentials :peer-id peer
+           {:node (tm/make) :auth envelope :peer-id peer
             :validators (vec (sort (keys genesis-powers))) :powers genesis-powers
             :validator-set genesis-powers :delivered-through #(:height @driver)})))
 

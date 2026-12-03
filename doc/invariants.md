@@ -207,7 +207,7 @@ attributes for stable receipt ordering, and looks up each binding by its indexed
 The current demo registers a metered guard that rejects negative assertions and all retractions. It checks success, both kinds of refusal, replay protection and the signed fuel receipts.
 
 The devnet runs a fixed equal-weight committee in one JVM. The client pins
-the public roster supplied by the local launcher, verifies Ed25519 precommits
+the public roster supplied by the local launcher, verifies composite precommits
 on each proposal and re-executes every block in its own JVM. Account and
 storage state are disposable. The demo assumes an empty rewards commit map
 and a fixed logical time per block; it does not exercise staking economics.

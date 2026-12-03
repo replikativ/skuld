@@ -4,7 +4,7 @@ A holder can pay any Netz identity from spendable liquid funds. The recipient ca
 
 ## Wallet operations
 
-The operator keeps its Netz recovery material offline and gives the validator process an Ed25519 voting key. In this example `payer` is an existing funded signer and `payer-nonce` is its next unsigned nonce. The receiving account starts at nonce 1.
+The operator keeps its Netz recovery material offline and gives the validator process independent Ed25519 envelope and RFC 10073 ML-DSA-65 + Ed25519 vote keys. In this example `payer` is an existing funded signer and `payer-nonce` is its next unsigned nonce. The receiving account starts at nonce 1.
 
 ```clojure
 (require '[clojure.core.async :refer [<!!]]
@@ -30,15 +30,16 @@ The operator keeps its Netz recovery material offline and gives the validator pr
       :urd.stake.intent/amount 3000000}]))
 ```
 
-Check the finalized staking intent result as well as the envelope receipt. A previously funded recipient can receive another payment. The account signature authorizes registration and the vote key signs a separate proof bound to the chain and operator namespace. The registered key is immutable in this profile. Anyone with spendable funds can delegate. At an epoch boundary the ledger ranks eligible validators by stake under the chain's power reduction and committee cap. The incumbents certify the next proposal carrying that change. The new power applies at the following height. Have the candidate ready to sync and vote before activation, particularly if its weight is needed for quorum.
+Check the finalized staking intent result as well as the envelope receipt. A previously funded recipient can receive another payment. The account signature authorizes registration and each online key signs a proof bound to the chain, operator namespace, and both public keys. The registered public credential is immutable in this profile. Anyone with spendable funds can delegate. At an epoch boundary the ledger ranks eligible validators by stake under the chain's power reduction and committee cap. The incumbents certify the next proposal carrying that change. The new power applies at the following height. Have the candidate ready to sync and vote before activation, particularly if its weight is needed for quorum.
 
 ## Starting the replica
 
-1. Obtain the chain's genesis ledger, policies and initial powers independently. Configure a unique chain ID, `:require-consensus-key? true`, and each genesis validator's public `:consensus-key` in its stake record. Keep the online vote secret and its signing WAL together across restarts.
-2. Initialize a fresh ledger from that genesis. Pass the driver atom, genesis powers, operator namespace, vote secret, and application's payload check to `skuld.join/node-options`. Proposals use a zero-based `:height` and a vector of canonical base64url signed CBOR frames in `:txs`. Use `skuld.join/proposal-frames` in the finalization handler.
+1. Obtain the chain's genesis ledger, policies and initial powers independently. Configure a unique chain ID, `:require-consensus-key? true`, and each genesis validator's public `:consensus-key` bundle in its stake record. Keep the online credentials and its signing WAL together across restarts.
+2. Initialize a fresh ledger from that genesis. Pass the driver atom, genesis powers, operator namespace, private credential, and application's payload check to `skuld.join/node-options`. Proposals use a zero-based `:height` and a vector of canonical base64url signed CBOR frames in `:txs`. Use `skuld.join/proposal-frames` in the finalization handler.
+   The proposal transaction budget is 3 MiB before base64 encoding. This reserves space in Kabel's WebSocket frame for a composite certificate with the default 100-validator committee. Check frame budgets when using a larger committee or an application payload with additional fields.
 3. Obtain a recent trusted checkpoint `{:cursor n :digest hex}` independently of the archive. A continuously following replica computes the digest by folding `skuld.join/history-digest` over finalized proposals in order, starting with nil. The checkpoint commits to the ordered history up to and excluding consensus height n. When old staking keys may have changed hands, verifying historical signatures alone cannot establish which chain the community currently follows.
 4. Call `(join/bootstrap! driver wal options checkpoint (join/http-history archive-url) apply-finalized!)` in fresh staging stores. The archive can be a static HTTP server serving one archival CBOR map `{:proposal p :certificate c}` per numeric height. Verification uses each historical committee's own keys and quorum. On failure discard the staging stores. A returning signer must recover its existing WAL to preserve double-sign protection.
-5. Start Urd's `validator/start-validator!` with the verified WAL, the same options and finalization handler, and a reachable Kabel seed. Every replica derives transport and vote verification keys from its own finalized staking state. A seed provides connectivity. Authorization comes from stake and verified keys.
+5. Start Urd's `validator/start-validator!` with the verified WAL, the same options and finalization handler, and a reachable Kabel seed. For public WSS, use an Nginx TLS endpoint and keep the upstream listener private. Every replica derives transport and vote verification keys from its own finalized staking state. A seed provides connectivity. Authorization comes from stake and verified keys.
 
 ## Serving transactions, certified history and checkpoints
 
@@ -66,7 +67,7 @@ GET `/history/<height>` for the archival CBOR record and GET `/checkpoint` for C
 
 ## Signer custody and recovery
 
-`signer/provision!` creates a new POSIX owner-only directory containing a freshly generated vote secret and a dedicated Konserve WAL. Keep its parent on a private durable volume. Provision once. During service, hold `(signer/open! dir chain operator-namespace)` open, use its `:private` and `:wal` with the validator, and stop the validator before closing the signer. Opening verifies the chain, namespace and WAL binding and takes an exclusive local file lock.
+`signer/provision!` creates a new POSIX owner-only directory containing fresh envelope and vote secrets and a dedicated Konserve WAL. Keep its parent on a private durable volume. Provision once. During service, hold `(signer/open! dir chain operator-namespace)` open, use its `:private` and `:wal` with the validator, and stop the validator before closing the signer. Opening verifies the chain, namespace and WAL binding and takes an exclusive local file lock.
 
 For a planned move, stop and fence the old process, copy or move the complete quiescent directory and ledger, then reopen on the new host. An old copy of the matching WAL can still omit later votes. Local locking cannot fence another machine or detect a volume rollback. If the latest signing state is lost or uncertain, keep that key offline. Use the staking exit and new-identity registration path to return with a fresh key. Run `bin/check-tendermint-restore` to exercise recovery of a lagging replica while preserving its own signing witness.
 

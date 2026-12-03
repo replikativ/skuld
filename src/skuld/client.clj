@@ -6,6 +6,7 @@
             [skuld.block :as block]
             [skuld.guard :as guard]
             [skuld.staking :as staking]
+            [skuld.validator-keys :as keys]
             [skuld.wire :as wire]
             [skuld.transaction :as transaction]
             [skuld.ledger.authz :as authz]
@@ -81,10 +82,10 @@
                 :urd.stake.intent/commission-num commission-num :urd.stake.intent/commission-den commission-den}]))
 
 (defn register-validator
-  "Sign a staking registration with the operator wallet and prove control of its online vote key."
-  [operator chain nonce vote-keypair commission-num commission-den]
-  (let [key (crypto/bytes->base64 (:public vote-keypair))
-        proof (<!! (sign/sign (:private vote-keypair) (staking/consensus-key-bytes chain (:ns operator) key)))]
+  "Sign a staking registration with the operator wallet and prove control of its vote and envelope keys."
+  [operator chain nonce credentials commission-num commission-den]
+  (let [key (crypto/bytes->base64 (:public credentials))
+        proof (keys/prove (:private credentials) (staking/consensus-key-bytes chain (:ns operator) key))]
     (register-validator-with-proof operator chain nonce {:consensus-key key :key-proof (crypto/bytes->base64 proof)}
                                    commission-num commission-den)))
 

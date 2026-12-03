@@ -3,10 +3,9 @@
   (:require [clojure.core.async :refer [<!!]]
             [skuld.staking :as staking]
             [skuld.wire :as wire]
-            [urd.consensus.auth :as auth]
+            [skuld.validator-keys :as keys]
             [urd.consensus.store :as store]
             [urd.consensus.stores.konserve :as wal]
-            [org.replikativ.geheimnis.sign :as sign]
             [urd.crypto :as crypto])
   (:import [java.nio.channels FileChannel]
            [java.nio.file Files Path StandardOpenOption]
@@ -22,9 +21,9 @@
    material. The account wallet can sign that declaration on another machine."
   [dir chain owner]
   (let [root (path dir)
-        {:keys [private public]} (checked (auth/generate-keypair))
+        {:keys [private public]} (keys/generate-keypair)
         key (crypto/bytes->base64 public)
-        proof (checked (sign/sign private (staking/consensus-key-bytes chain owner key)))
+        proof (keys/prove private (staking/consensus-key-bytes chain owner key))
         binding (str (random-uuid))
         descriptor {:chain chain :owner owner :private private :public public :binding binding}]
     (Files/createDirectory root (into-array FileAttribute [(PosixFilePermissions/asFileAttribute
@@ -56,6 +55,8 @@
       (let [d (wire/decode-frame (Files/readAllBytes file) 4096)]
         (when-not (and (= chain (:chain d)) (= owner (:owner d)) (string? (:binding d)))
           (throw (ex-info "Signer identity mismatch" {})))
+        (keys/private-keys (:private d))
+        (keys/public-keys (:public d))
         (when-not (.isDirectory (.toFile (.resolve root "wal")))
           (throw (ex-info "Signer WAL binding mismatch" {})))
         (let [w (wal/connect-fs-store! (str (.resolve root "wal")))]
