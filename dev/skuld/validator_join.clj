@@ -16,7 +16,7 @@
             [skuld.wire :as wire]
             [superv.async :refer [S <??]]
             [urd.consensus.algorithms.tendermint :as tm]
-            [urd.consensus.auth :as auth]
+            [skuld.validator-keys :as keys]
             [urd.consensus.store :as store]
             [urd.consensus.stores.konserve :as wal]
             [urd.consensus.validator :as validator]
@@ -27,7 +27,7 @@
 (def policy {:chain chain :epoch-length 3 :require-consensus-key? true})
 
 (defn- operator []
-  {:wallet (client/signer (client/new-identity)) :vote (<!! (auth/generate-keypair))})
+  {:wallet (client/signer (client/new-identity)) :vote (keys/generate-keypair)})
 
 (defn- check [ok message]
   (when-not ok (throw (ex-info message {}))))
@@ -41,7 +41,7 @@
 
 (defn- replica [dir label genesis vote-wal]
   (let [cfg {:store {:backend :file :path (str dir "/db-" label) :id (random-uuid)}
-             :schema-flexibility :write :keep-history? true :value-caps :default}
+             :schema-flexibility :write :keep-history? true :value-caps :default :max-string-length 65536}
         _ (d/create-database cfg)
         c (d/connect cfg)
         st (reduce (fn [s {:keys [id key]}]
@@ -59,7 +59,7 @@
 (defn- valid-payload? [{:keys [height txs] :as v}]
   (and (every? #{:id :height :txs :validator-updates} (keys v))
        (nat-int? height) (vector? txs) (<= (count txs) block/max-envelopes)
-       (every? #(wire/bounded-text? % 8192) txs)))
+       (every? #(wire/bounded-text? % 16384) txs)))
 
 (defn- apply-value! [{:keys [driver digest]} {:keys [height] :as proposal}]
   (let [h (inc height)

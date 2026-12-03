@@ -19,6 +19,35 @@ should hold.*
 
 > **Status** — Skuld is an experimental, unaudited library. There is no public network. See [known limitations](#known-incomplete).
 
+## Validator transport and vote keys
+
+For a public WSS listener, terminate TLS at Nginx and proxy WebSocket upgrades
+to the private Kabel/http-kit endpoint. Check that the actual public client
+negotiates TLS 1.3 with `X25519MLKEM768` if you require hybrid key exchange.
+Keep the backend port unpublished and reachable only by the proxy. See
+[Kabel's proxy configuration](https://github.com/replikativ/kabel#wss-behind-nginx)
+and [Urd's deployment guidance](https://github.com/replikativ/urd/blob/main/doc/security.md#wss-deployment).
+
+Skuld validators use an independent Ed25519 envelope key and a mandatory
+RFC 10073 ML-DSA-65 + Ed25519 vote key. The validator registration binds
+both public keys with proofs of possession. Start a fresh testnet with
+new validator credentials. `bin/check-guard-devnet` runs four validators
+and uses an independent client to verify the resulting hybrid certificates.
+`bin/check-validator-join` exercises registration, bootstrap, and voting with
+fresh credentials. The join drill gives Datahike a 65,536-character string cap
+so it can persist block checkpoints containing the registration proof.
+
+To run the guard devnet through Nginx, configure the proxy upstream for the
+chosen local port and point the three follower validators at its WSS URL:
+
+```sh
+SKULD_DEVNET_PORT=48080 SKULD_DEVNET_WSS_URL=wss://validator.example.org/kabel \
+  bin/check-guard-devnet
+```
+
+All followers must trust the certificate for that URL. The default command
+uses local WebSockets.
+
 ## Install
 
 Add the [Clojars release](https://clojars.org/org.replikativ/skuld) to your application’s `deps.edn`:
@@ -172,8 +201,8 @@ clj -M:test
 The suite exercises two integration scenarios:
 
 - **four validators over websockets** — each with its own file-backed datahike
-  database, speaking Tendermint through kabel with real Ed25519 identities and
-  wall-clock timers. Nothing coordinates the four databases; if they agree it
+  database, speaking Tendermint through Kabel with Ed25519 envelope identities,
+  hybrid vote signatures, and wall-clock timers. Nothing coordinates the four databases; if they agree it
   is because consensus made them agree. Order is asserted, not just content.
 - **three separate JVMs** replaying the same blocks and comparing their
   databases datom for datom, because determinism is what the whole thing rests
@@ -223,11 +252,14 @@ separate Skuld tests. The Tendermint set-change simulation applies blocks to
 independent Skuld databases, derives a jailed validator’s removal from stake,
 then checks that the remaining validators activate the new powers and continue
 committing. Compute each proposal’s content ID after attaching these updates.
-For a stake-backed validator, install `skuld.consensus/tendermint-options`
-with a getter for the local driver and the application's payload validator.
-This requires Urd's `:valid-at-height?` callback. The validator compares the
-updates with its own applied ledger at the consensus height, including during
-catch-up. The stake projection stores the expected updates in the same
+For a stake-backed validator, use `skuld.join/node-options` with the local
+driver atom, trusted genesis powers, operator namespace, private validator
+credential, and application's payload validator. It configures hybrid vote
+signing and verification, Ed25519 envelope authentication, and proposal
+validation at the consensus height. See the [validator join guide](doc/validator-join.md)
+for provisioning, bootstrap, and startup. The validator compares updates with
+its own applied ledger at the consensus height, including during catch-up.
+The stake projection stores the expected updates in the same
 transaction as the block's final stake state, so reopening the driver preserves
 an outstanding change. All validators must upgrade together because this adds
 data to the application state. A non-genesis legacy stake database without a
@@ -235,7 +267,7 @@ recorded update boundary requires replay from verified history before voting.
 
 Run `bin/check-tendermint-restore` to exercise offline state transfer. It
 starts three fresh JVMs and uses temporary file stores and per-validator
-Ed25519 identities. The returning peer stops at cursor 3. The surviving
+envelope identities and composite vote keys. The returning peer stops at cursor 3. The surviving
 quorum changes voting power and reaches cursor 12 with a three-height
 decision window. After the donor stops, stage its database image and compare
 the application digest and cursor with an independently trusted consensus

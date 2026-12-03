@@ -4,7 +4,7 @@
          '[skuld.ledger.datahike :as ledger]
          '[urd.consensus.algorithms.tendermint :as tm]
          '[urd.consensus.attest :as attest]
-         '[urd.consensus.auth :as auth]
+         '[skuld.validator-keys :as validator-keys]
          '[urd.consensus.networks.simulation :as transport]
          '[urd.consensus.node :as node]
          '[urd.consensus.runtime :as rt]
@@ -36,11 +36,12 @@
       (doseq [p peers]
         (let [l (ledger/open (config (if (and staged? (= p :d)) "staged" (db-dir p))) {})
               w (open-wal p)
-              identity {:chain :restore-drill :peer-id p :public-keys pubs
-                        :private-key (crypto/base64->bytes (get-in keys [p :private]))}
+              {:keys [vote envelope]} (validator-keys/credentials
+                                       :restore-drill p (crypto/base64->bytes (get-in keys [p :private]))
+                                       (constantly pubs))
               runtime (await! (rt/start-runtime!
-                               (merge (ledger/handlers l) (attest/attestations identity)
-                                      {:peer-id p :node (tm/make) :validators ids :auth identity
+                               (merge (ledger/handlers l) (attest/attestations vote)
+                                      {:peer-id p :node (tm/make) :validators ids :auth envelope
                                        :network (transport/create-simulation-network p router)
                                        ;; Exercise file-backed recovery at the runtime's normal clock rate.
                                        :store w :wal-retention 2 :decision-retention 3
@@ -98,7 +99,7 @@
     "seed"
     (do
       (spit (path "identity.edn")
-            (pr-str (into {} (for [id ids :let [pair (await! (auth/generate-keypair))]]
+            (pr-str (into {} (for [id ids :let [pair (validator-keys/generate-keypair)]]
                                [id (update-vals pair crypto/bytes->base64)]))))
       (doseq [id ids] (d/create-database (config (db-dir id))))
       (run-cluster ids 3 false))

@@ -2,8 +2,7 @@
   "Durable transaction ingress and certified history for one local replica.
    Open a dedicated store once per process. The validator calls publish! in
    finalized height order while the signing committee is still available."
-  (:require [clojure.core.async :refer [<!!]]
-            [org.replikativ.geheimnis.sign :as sign]
+  (:require [skuld.validator-keys :as keys]
             [urd.consensus.attest :as attest]
             [konserve.core :as k]
             [konserve.filestore :as fs]
@@ -51,7 +50,7 @@
     (if (and items (< (count out) block/max-envelopes))
       (let [item (first items)
             next-size (+ size (quot (* 3 (count item)) 4))]
-        (if (<= next-size block/max-block-bytes)
+        (if (<= next-size join/max-proposal-bytes)
           (recur (next items) (conj out item) next-size)
           out))
       out)))
@@ -64,9 +63,7 @@
     (when-not (and chain (seq powers) (every? pubkeys (keys powers)))
       (throw (ex-info "Incomplete archive verification committee" {})))
     {:powers powers :validators (vec (keys powers)) :membership tm/power-weighted-bft
-     :verify-vote (fn [voter payload sig]
-                    (true? (<!! (sign/verify (get pubkeys voter)
-                                             (attest/vote-bytes chain voter payload) sig))))}))
+     :verify-vote (attest/voter-verifier chain (update-vals pubkeys (comp :vote keys/public-keys)))}))
 
 (defn publish!
   "Append a decision from a locally following validator. verifier is the Urd
