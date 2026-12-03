@@ -252,11 +252,14 @@ separate Skuld tests. The Tendermint set-change simulation applies blocks to
 independent Skuld databases, derives a jailed validator’s removal from stake,
 then checks that the remaining validators activate the new powers and continue
 committing. Compute each proposal’s content ID after attaching these updates.
-For a stake-backed validator, install `skuld.consensus/tendermint-options`
-with a getter for the local driver and the application's payload validator.
-This requires Urd's `:valid-at-height?` callback. The validator compares the
-updates with its own applied ledger at the consensus height, including during
-catch-up. The stake projection stores the expected updates in the same
+For a stake-backed validator, use `skuld.join/node-options` with the local
+driver atom, trusted genesis powers, operator namespace, private validator
+credential, and application's payload validator. It configures hybrid vote
+signing and verification, Ed25519 envelope authentication, and proposal
+validation at the consensus height. See the [validator join guide](doc/validator-join.md)
+for provisioning, bootstrap, and startup. The validator compares updates with
+its own applied ledger at the consensus height, including during catch-up.
+The stake projection stores the expected updates in the same
 transaction as the block's final stake state, so reopening the driver preserves
 an outstanding change. All validators must upgrade together because this adds
 data to the application state. A non-genesis legacy stake database without a
